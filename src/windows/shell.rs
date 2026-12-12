@@ -402,6 +402,14 @@ impl Shell {
             // Closes the pick that's showing: no trace, no context.
             return Command::Pick { kind, search };
         }
+        // The other picker's labels may be up: the machine ends that pick
+        // when this command reaches it, but its overlay holds the focus
+        // now, so the context and layout below would read jumpkey's own
+        // window. Hide it first (the machine's HideLabels is then a
+        // no-op). Not needed once the overlay stops taking focus (PR 4).
+        if self.overlay.is_shown() {
+            self.overlay.hide();
+        }
         let name = match kind {
             PickKind::Element => "element",
             PickKind::Window => "window",

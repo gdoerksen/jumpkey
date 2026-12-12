@@ -57,6 +57,7 @@ pub const CASES: &[&str] = &[
     "click-cancel",
     "foreground-cancel",
     "window-pick",
+    "switch-picker",
     "lone-alt",
     "menu-win32",
 ];
@@ -327,6 +328,7 @@ fn run_case(rig: &mut Rig, case: &str, rep: usize) -> CaseResult {
         "click-cancel" => click_cancel(rig),
         "foreground-cancel" => foreground_cancel(rig),
         "window-pick" => window_pick(rig),
+        "switch-picker" => switch_picker(rig, rep),
         "lone-alt" => lone_alt(rig),
         "menu-win32" => menu_win32(rig),
         other => bail!("no such case {other}"),
@@ -836,6 +838,48 @@ fn window_pick(rig: &mut Rig) -> CaseResult {
     }
     if !pump_until(Duration::from_secs(1), || window::foreground() == want) {
         fail!("chosen window didn't get the foreground");
+    }
+    Ok(Ok(String::new()))
+}
+
+/// The element hotkey while the window picker's labels show switches
+/// pickers: the window labels close and the element picker labels the
+/// page that was in front (not jumpkey's own overlay), so typing a
+/// label clicks the button.
+fn switch_picker(rig: &mut Rig, rep: usize) -> CaseResult {
+    let s0 = ready_page(rig)?;
+    let id = button_id(rep, 2);
+    let Some(rect) = rig.uia.rect_of_id(rig.target.hwnd, &id) else {
+        bail!("UI Automation can't find #{id} on the fixture page");
+    };
+    let Some(overlay) = press_and_show(rig, &rig.window.clone())? else {
+        fail!("no window picker overlay");
+    };
+    // The window picker's labels line.
+    let _ = rig.labels.next(Duration::from_secs(1));
+    pump_sleep(Duration::from_millis(200));
+    if press_and_show(rig, &rig.element.clone())?.is_none() {
+        fail!("no element labels after the switch");
+    }
+    let Some(labels) = rig.labels.next(Duration::from_secs(1)) else {
+        fail!("no labels line for the element picker");
+    };
+    let Some(label) = label_for(&labels, rect) else {
+        fail!(
+            "element labels aren't on the page ({} labels, none over #{id})",
+            labels.len()
+        );
+    };
+    input::type_text(&label)?;
+    if !wait_hidden(rig, overlay, HIDE_TIMEOUT) {
+        fail!("overlay still showing after the label");
+    }
+    let Some(s1) = wait_action(rig.target.hwnd, num(&s0, "n"), HIDE_TIMEOUT) else {
+        fail!("no action reached the page");
+    };
+    let want = format!("click:{id}");
+    if s1.get("last") != Some(&want) {
+        fail!("wrong action: {:?}, wanted {want}", s1.get("last"));
     }
     Ok(Ok(String::new()))
 }

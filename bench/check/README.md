@@ -21,6 +21,7 @@ page. The harness reads only that page's title.
 | `click-cancel` | Clicks an empty area of the page while labels show | Labels close and the page receives the click |
 | `foreground-cancel` | Switches to another window while labels show | Labels close |
 | `window-pick` | Window picker: types the label of the harness's own window | That window becomes the foreground window |
+| `switch-picker` | Element hotkey while the window picker's labels show, then types a button's label | The window labels close, the element labels are on the page (not jumpkey's own window), and the button is clicked |
 | `lone-alt` | On the Win32 check window, taps Alt alone while labels show | The window never enters menu-bar mode |
 | `menu-win32` | Opens a popup menu on the check window, then shows labels and presses Esc | The menu stays open while labels show and after Esc |
 

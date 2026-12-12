@@ -1648,7 +1648,10 @@ unsafe extern "system" fn scroll_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
             SCROLL_HOOK_TARGET.with(|cell| {
                 let hwnd = cell.get();
                 if !hwnd.0.is_null() {
-                    let _ = PostMessageW(hwnd, WM_SCROLL_DISMISS, WPARAM(0), LPARAM(0));
+                    // Tagged with this showing's number, so a message
+                    // still queued when the next labels show is ignored.
+                    let shown = SHOWN.with(|s| s.get());
+                    let _ = PostMessageW(hwnd, WM_SCROLL_DISMISS, WPARAM(shown), LPARAM(0));
                 }
             });
         }
@@ -1679,7 +1682,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_SCROLL_DISMISS => {
-            push_input(|| Input::Cancel(CancelBy::Wheel));
+            if wp.0 == SHOWN.with(|s| s.get()) {
+                push_input(|| Input::Cancel(CancelBy::Wheel));
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -1790,6 +1795,7 @@ impl PickOverlay {
             // Pixels handed to DWM (UpdateLayeredWindow) but not yet shown.
             crate::tel_event!("first_ulw");
             // Keys and focus loss count from here on.
+            SHOWN.with(|s| s.set(s.get().wrapping_add(1)));
             LIVE.with(|l| l.set(true));
             LAST_BUTTON_DOWN.with(|c| c.set(None));
             {
@@ -1857,6 +1863,9 @@ impl Drop for PickOverlay {
 thread_local! {
     /// Whether labels show, so the window procedure queues input.
     static LIVE: Cell<bool> = const { Cell::new(false) };
+    /// Number of the current (or last) showing, carried by
+    /// `WM_SCROLL_DISMISS` so a stale one can be told apart.
+    static SHOWN: Cell<usize> = const { Cell::new(0) };
     /// Input queued by the window procedure for [`take_input`].
     static INPUT: RefCell<Vec<Input>> = const { RefCell::new(Vec::new()) };
 }

@@ -41,6 +41,8 @@ use jumpkey::windows::{
     tray::{Tray, TrayCommand},
 };
 
+/// Parsed command-line flags. Hand-rolled so we don't pull in `clap` for
+/// a handful of options.
 #[derive(Debug, Default, Clone, Copy)]
 struct Cli {
     no_tray: bool,

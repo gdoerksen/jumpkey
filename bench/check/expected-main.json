@@ -11,6 +11,7 @@
   "click-cancel": "pass",
   "foreground-cancel": "pass",
   "window-pick": "pass",
+  "switch-picker": "pass",
   "lone-alt": "pass",
   "menu-win32": "fail"
 }
