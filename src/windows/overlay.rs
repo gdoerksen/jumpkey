@@ -56,15 +56,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassInfoExW,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassExW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HHOOK, IDC_ARROW, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WH_MOUSE_LL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, GetClassInfoExW, GetSystemMetrics,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, HHOOK, IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use super::label_text::{Coverage, Font, LabelText, Role, TextItem};
@@ -92,21 +91,7 @@ const WM_SCROLL_DISMISS: u32 = 0x8000;
 const WM_MOUSEHWHEEL_RAW: u32 = 0x020E;
 
 pub use crate::app::hints::{Hint, PickModifier};
-use crate::app::{PickKey, PickSession, PickStep};
-
-/// What [`pick_hint`] returns on a successful pick: which hint was
-/// chosen, plus the modifier (if any) the user held to influence what
-/// happens next. Callers that don't care about modifiers can ignore
-/// [`PickResult::modifier`] entirely.
-#[derive(Debug, Clone, Copy)]
-pub struct PickResult {
-    /// Index into the input `hints` vec the user picked.
-    pub index: usize,
-    /// Modifier key held at the moment the pick completed. See
-    /// [`PickModifier`] for the precedence rule when multiple
-    /// modifiers are held.
-    pub modifier: PickModifier,
-}
+use crate::app::{CancelBy, Input, PickKey};
 
 /// Outline of a hint badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -594,35 +579,6 @@ fn callout_candidates(
     out
 }
 
-/// Why an overlay closed without a pick, for telemetry (`cancel_by`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CancelReason {
-    /// Esc pressed.
-    Esc,
-    /// Focus moved away right after a mouse button press: the user
-    /// clicked outside the badges.
-    Click,
-    /// Focus moved away without a recent click (Alt+Tab, the Windows
-    /// key, another window taking focus).
-    FocusLost,
-    /// The mouse wheel was turned.
-    Wheel,
-    /// The message loop ended (`WM_QUIT`), e.g. jumpkey is exiting.
-    Quit,
-}
-
-impl CancelReason {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Esc => "esc",
-            Self::Click => "click",
-            Self::FocusLost => "focus_lost",
-            Self::Wheel => "wheel",
-            Self::Quit => "quit",
-        }
-    }
-}
-
 /// A focus loss this soon after a mouse button press counts as a click.
 /// Generous: the app under the pointer activates on button-down, well
 /// within this, while a separate Alt+Tab a second later doesn't count.
@@ -630,35 +586,19 @@ const CLICK_TO_FOCUS_LOSS_MS: u64 = 1000;
 
 /// Classify a focus loss from the time since the last mouse button press
 /// during this pick (`None` = no press).
-fn focus_loss_reason(ms_since_button: Option<u64>) -> CancelReason {
+fn focus_loss_reason(ms_since_button: Option<u64>) -> CancelBy {
     match ms_since_button {
-        Some(ms) if ms <= CLICK_TO_FOCUS_LOSS_MS => CancelReason::Click,
-        _ => CancelReason::FocusLost,
+        Some(ms) if ms <= CLICK_TO_FOCUS_LOSS_MS => CancelBy::Click,
+        _ => CancelBy::FocusLost,
     }
 }
 
 struct OverlayState {
     laid: Vec<LaidHint>,
     style: HintStyle,
-    /// The label matcher: what has been typed, and what each key does
-    /// (platform-free, `crate::app::pick`).
-    session: PickSession,
-    /// Index into `laid` of the chosen entry, set by `key_down` on a full
-    /// label match. `None` means "user cancelled or window closed."
-    selected: Option<usize>,
-    /// Modifier key held at the moment `selected` was set. Sampled in
-    /// `key_down` on the completing keystroke so the caller (see
-    /// `PickResult`) can decide between Invoke / DoubleClick / RightClick.
-    /// Meaningful only when `selected` is `Some`.
-    modifier: PickModifier,
-    /// Set to `true` when the modal pump should exit (selection made,
-    /// Esc pressed, or focus lost). Replaces the old DestroyWindow +
-    /// PostQuitMessage flow now that the HWND is persistent.
-    done: bool,
-    /// Why the overlay closed, when `selected` is `None`. Starts as
-    /// `Quit`: the only way out that doesn't set it is the message loop
-    /// ending.
-    cancel: CancelReason,
+    /// The typed prefix (the pick machine's matcher decides it); hints
+    /// that don't start with it are hidden.
+    typed: String,
     /// Rasterised label (and extra-pill title) text, parallel to `laid`.
     /// Built once at pick start; frames just composite the masks.
     text: Vec<HintText>,
@@ -716,15 +656,10 @@ impl OverlayState {
                 });
             }
         }
-        let session = PickSession::new(laid.iter().map(|h| h.label.clone()).collect());
         Self {
             laid,
             style,
-            session,
-            selected: None,
-            modifier: PickModifier::None,
-            done: false,
-            cancel: CancelReason::Quit,
+            typed: String::new(),
             text,
             callout_geom,
             sprites,
@@ -867,7 +802,7 @@ impl OverlayState {
         text: &HintText,
     ) {
         // Hide hints whose label doesn't match the typed prefix.
-        let typed = self.session.typed();
+        let typed = self.typed.as_str();
         if !typed.is_empty() && !laid.label.starts_with(typed) {
             return;
         }
@@ -1001,39 +936,26 @@ impl OverlayState {
             }
         }
     }
+}
 
-    fn key_down(&mut self, vk: u32, scancode: u32) {
-        let key = if vk == VK_ESCAPE.0 as u32 {
-            PickKey::Esc
-        } else if vk == VK_BACK.0 as u32 {
-            PickKey::Backspace
-        } else {
-            // The characters the key produces on the active layout and on
-            // QWERTY; the matcher decides which one counts.
-            let (os, qwerty) = super::keyboard_layout::key_chars(vk, scancode);
-            PickKey::Char { os, qwerty }
-        };
-        // Modifiers only matter on the key that completes a label, and
-        // this is that key's own event, so reading them now is reading
-        // them "on the completing keystroke".
-        let step = self.session.on_key(key, current_modifier());
-        if step.typed_a_char() {
-            crate::telemetry::note_key();
-        }
-        match step {
-            PickStep::Cancel => {
-                self.selected = None;
-                self.cancel = CancelReason::Esc;
-                self.done = true;
-            }
-            PickStep::Erased => crate::telemetry::note_backspace(),
-            PickStep::Complete { index, modifier } => {
-                self.modifier = modifier;
-                self.selected = Some(index);
-                self.done = true;
-            }
-            PickStep::Unchanged | PickStep::Typed | PickStep::Reset => {}
-        }
+/// The pick key a `WM_KEYDOWN` stands for, with the Ctrl/Shift state at
+/// that moment. Modifiers only matter on the key that completes a label,
+/// and this is that key's own event, so reading them now is reading them
+/// "on the completing keystroke".
+fn key_input(vk: u32, scancode: u32) -> Input {
+    let key = if vk == VK_ESCAPE.0 as u32 {
+        PickKey::Esc
+    } else if vk == VK_BACK.0 as u32 {
+        PickKey::Backspace
+    } else {
+        // The characters the key produces on the active layout and on
+        // QWERTY; the matcher decides which one counts.
+        let (os, qwerty) = super::keyboard_layout::key_chars(vk, scancode);
+        PickKey::Char { os, qwerty }
+    };
+    Input::Key {
+        key,
+        modifier: current_modifier(),
     }
 }
 
@@ -1735,23 +1657,6 @@ unsafe extern "system" fn scroll_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = lp.0 as *const CREATESTRUCTW;
-        let state_ptr = (*cs).lpCreateParams;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-
-    // GWLP_USERDATA points at the OverlayState owned by the active
-    // pick_hint() call. It's null between picks (the persistent HWND is
-    // hidden), in which case we just forward to DefWindowProc — the
-    // window has nothing to render or react to.
-    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OverlayState;
-    if state_ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-    let state = &mut *state_ptr;
-
     match msg {
         // ULW_ALPHA layered windows don't get WM_PAINT for their content
         // (DWM composites directly from the DIB we hand it via
@@ -1759,38 +1664,42 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         // to BeginPaint/EndPaint on the layered surface.
         WM_PAINT => LRESULT(0),
         WM_KEYDOWN => {
-            state.key_down(wp.0 as u32, ((lp.0 as u32) >> 16) & 0xFF);
+            push_input(|| key_input(wp.0 as u32, ((lp.0 as u32) >> 16) & 0xFF));
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            // Treat focus loss as cancel — but only when the pick is
-            // still active. The persistent-overlay teardown calls
-            // ShowWindow(SW_HIDE) on a window that still owns focus,
-            // and Windows synchronously dispatches WM_KILLFOCUS during
-            // that hide; without the `state.done` guard that path would
-            // clobber a just-set `selected` back to `None` and silently
-            // swallow the user's pick.
-            if !state.done {
+            // Focus loss cancels, but only while labels show: hiding the
+            // overlay (which still owns focus) sends WM_KILLFOCUS too.
+            push_input(|| {
                 let since = LAST_BUTTON_DOWN
                     .with(|c| c.get())
                     .map(|t| t.elapsed().as_millis() as u64);
-                state.selected = None;
-                state.cancel = focus_loss_reason(since);
-                state.done = true;
-            }
+                Input::Cancel(focus_loss_reason(since))
+            });
             LRESULT(0)
         }
         WM_SCROLL_DISMISS => {
-            if !state.done {
-                tracing::debug!("overlay dismissed: scroll detected");
-                state.selected = None;
-                state.cancel = CancelReason::Wheel;
-                state.done = true;
-            }
+            push_input(|| Input::Cancel(CancelBy::Wheel));
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+/// Queue an input for the main loop, if labels show.
+fn push_input(input: impl FnOnce() -> Input) {
+    if LIVE.with(|l| l.get()) {
+        let input = input();
+        INPUT.with(|q| q.borrow_mut().push(input));
+    }
+}
+
+/// Inputs the overlay received since the last call (keys, and the
+/// focus loss, click or wheel that cancel a pick), oldest first. The
+/// main loop calls this after every message it dispatches and hands
+/// them to the pick machine.
+pub fn take_input() -> Vec<Input> {
+    INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
 unsafe fn ensure_class_registered(hinstance: HINSTANCE) -> Result<()> {
@@ -1826,51 +1735,139 @@ unsafe fn virtual_screen_rect() -> (i32, i32, i32, i32) {
     )
 }
 
-/// Show the hint overlay and block on a Win32 message loop until the
-/// user picks a hint, presses `Esc`, or the window loses focus.
+/// One pick's labels on screen, driven by the main loop: [`show`],
+/// [`set_typed`] as the user types, [`hide`]. The overlay takes focus
+/// so the keys reach it (until roadmap step 6 PR 4 reads them from the
+/// hook); its window procedure queues them for [`take_input`] instead
+/// of handling them, so the pick machine decides what they mean.
 ///
-/// Returns `Ok(Some(result))` describing the chosen hint and the
-/// modifier (if any) held when the user committed the pick — see
-/// [`PickResult`]. Returns `Ok(None)` on cancel / focus loss / empty
-/// input.
+/// The HWND, off-screen DIB and memory DC are created on the first
+/// [`show`] and reused, so only the first pick pays the window
+/// creation cost (~20-40 ms on Windows 11).
 ///
-/// The HWND, off-screen DIB, and memory DC are owned by a thread-local
-/// [`PersistentOverlay`] and reused across calls; only the per-pick
-/// [`OverlayState`] is allocated/freed each time. This drops the
-/// per-pick window-creation latency (~20-40 ms on Windows 11) to zero
-/// after the first hotkey press.
-pub fn pick_hint(hints: Vec<Hint>, style: HintStyle) -> Result<Option<PickResult>> {
-    if hints.is_empty() {
-        return Ok(None);
-    }
-    #[cfg(feature = "telemetry")]
-    super::bench_labels::record(hints.iter().map(|h| (h.label.as_str(), &h.bounds)));
-
-    PERSISTENT_OVERLAY.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            let _s = crate::tel_span!("overlay_create").entered();
-            *slot = Some(unsafe { PersistentOverlay::new()? });
-        }
-        let overlay = slot.as_mut().expect("just initialized");
-        unsafe { overlay.run_pick(hints, style) }
-    })
+/// [`show`]: PickOverlay::show
+/// [`set_typed`]: PickOverlay::set_typed
+/// [`hide`]: PickOverlay::hide
+#[derive(Default)]
+pub struct PickOverlay {
+    surface: Option<PersistentOverlay>,
+    state: Option<OverlayState>,
+    mouse_hook: Option<HHOOK>,
 }
 
-// Per-thread cache of the persistent overlay. Hotkey handling is
-// single-threaded (it runs on the main message loop), so a thread-local
-// is enough to make the HWND/DIB/DC truly process-wide.
+impl PickOverlay {
+    /// A hidden overlay; nothing is created until [`Self::show`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether labels show.
+    pub fn is_shown(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// Draw `hints` and show them, taking focus. Replaces labels that
+    /// already show.
+    pub fn show(&mut self, hints: Vec<Hint>, style: HintStyle) -> Result<()> {
+        self.hide();
+        if hints.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "telemetry")]
+        super::bench_labels::record(hints.iter().map(|h| (h.label.as_str(), &h.bounds)));
+        if self.surface.is_none() {
+            let _s = crate::tel_span!("overlay_create").entered();
+            self.surface = Some(unsafe { PersistentOverlay::new()? });
+        }
+        let surface = self.surface.as_mut().expect("just created");
+        let state = unsafe { surface.prepare(hints, style)? };
+        let state = self.state.insert(state);
+        unsafe {
+            {
+                let _s = crate::tel_span!("render").entered();
+                surface.render(state);
+            }
+            // Pixels handed to DWM (UpdateLayeredWindow) but not yet shown.
+            crate::tel_event!("first_ulw");
+            // Keys and focus loss count from here on.
+            LIVE.with(|l| l.set(true));
+            LAST_BUTTON_DOWN.with(|c| c.set(None));
+            {
+                // SW_SHOWNOACTIVATE keeps the focused app visually
+                // unchanged underneath; SetForegroundWindow + SetFocus
+                // route the keys to the overlay.
+                let _s = crate::tel_span!("show_focus").entered();
+                let _ = ShowWindow(surface.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetForegroundWindow(surface.hwnd);
+                let _ = SetFocus(surface.hwnd);
+            }
+            crate::tel_event!("shown");
+            // Windows 10+'s "scroll inactive windows" sends WM_MOUSEWHEEL
+            // to the window under the cursor, not the focused overlay.
+            // The hook sees the wheel first and posts WM_SCROLL_DISMISS,
+            // so the pick cancels before the labels drift from the
+            // scrolled content.
+            SCROLL_HOOK_TARGET.with(|cell| cell.set(surface.hwnd));
+            self.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(scroll_hook_proc), None, 0).ok();
+        }
+        Ok(())
+    }
+
+    /// Hide the labels that don't start with `typed`.
+    pub fn set_typed(&mut self, typed: &str) {
+        let (Some(surface), Some(state)) = (self.surface.as_mut(), self.state.as_mut()) else {
+            return;
+        };
+        if state.typed != typed {
+            state.typed = typed.to_owned();
+            unsafe { surface.render(state) };
+        }
+    }
+
+    /// Hide the labels (no-op when hidden). Input the window received
+    /// but nobody took yet is dropped with them.
+    pub fn hide(&mut self) {
+        if self.state.take().is_none() {
+            return;
+        }
+        // Before anything else, so the WM_KILLFOCUS that hiding a
+        // focused window sends doesn't read as a cancel.
+        LIVE.with(|l| l.set(false));
+        if let Some(hook) = self.mouse_hook.take() {
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        }
+        SCROLL_HOOK_TARGET.with(|cell| cell.set(HWND(std::ptr::null_mut())));
+        if let Some(surface) = &self.surface {
+            unsafe {
+                let _ = ShowWindow(surface.hwnd, SW_HIDE);
+            }
+        }
+        INPUT.with(|q| q.borrow_mut().clear());
+    }
+}
+
+impl Drop for PickOverlay {
+    fn drop(&mut self) {
+        self.hide();
+    }
+}
+
 thread_local! {
-    static PERSISTENT_OVERLAY: RefCell<Option<PersistentOverlay>> = const { RefCell::new(None) };
+    /// Whether labels show, so the window procedure queues input.
+    static LIVE: Cell<bool> = const { Cell::new(false) };
+    /// Input queued by the window procedure for [`take_input`].
+    static INPUT: RefCell<Vec<Input>> = const { RefCell::new(Vec::new()) };
 }
 
 // Overlay HWND exposed to `scroll_hook_proc` so the low-level mouse
-// hook can post `WM_SCROLL_DISMISS` to the right window. Set/cleared
-// inside `PersistentOverlay::run_pick`; null between picks.
+// hook can post `WM_SCROLL_DISMISS` to the right window. Set in
+// `PickOverlay::show`, cleared in `hide`.
 thread_local! {
     static SCROLL_HOOK_TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    /// Last mouse button press seen by `scroll_hook_proc` during the
-    /// current pick, to tell a click-away from other focus losses.
+    /// Last mouse button press seen by `scroll_hook_proc` while labels
+    /// show, to tell a click-away from other focus losses.
     static LAST_BUTTON_DOWN: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
@@ -1972,23 +1969,18 @@ impl PersistentOverlay {
         Ok(())
     }
 
-    unsafe fn run_pick(
-        &mut self,
-        hints: Vec<Hint>,
-        style: HintStyle,
-    ) -> Result<Option<PickResult>> {
+    /// Lay out `hints` for the current desktop, scaled for the DPI of
+    /// the monitor the first hint is on.
+    unsafe fn prepare(&mut self, hints: Vec<Hint>, style: HintStyle) -> Result<OverlayState> {
         self.ensure_geometry()?;
-
-        let (vx, vy, vw, vh) = (self.origin_x, self.origin_y, self.width, self.height);
         tracing::debug!(
-            vx,
-            vy,
-            vw,
-            vh,
+            vx = self.origin_x,
+            vy = self.origin_y,
+            vw = self.width,
+            vh = self.height,
             hint_count = hints.len(),
             "overlay virtual desktop rect"
         );
-
         let mut style = style;
         if style.auto_scale_dpi {
             if let Some(first) = hints.first() {
@@ -1999,106 +1991,19 @@ impl PersistentOverlay {
                 }
             }
         }
+        let _s = crate::tel_span!("overlay_state", n = hints.len() as u64).entered();
+        Ok(OverlayState::new(
+            hints,
+            style,
+            self.origin_x,
+            self.origin_y,
+            &mut self.text,
+        ))
+    }
 
-        let mut state = {
-            let _s = crate::tel_span!("overlay_state", n = hints.len() as u64).entered();
-            OverlayState::new(hints, style, vx, vy, &mut self.text)
-        };
-
-        // Bind the state pointer to the persistent HWND so wnd_proc can
-        // route key events into it. We clear the pointer before
-        // dropping the state so a stray late message can't dereference
-        // freed memory.
-        SetWindowLongPtrW(
-            self.hwnd,
-            GWLP_USERDATA,
-            (&mut state as *mut OverlayState) as isize,
-        );
-
-        // Initial render + show. ShowWindow with SW_SHOWNOACTIVATE keeps
-        // the previously focused app visually unchanged underneath the
-        // overlay; we still SetForegroundWindow + SetFocus so key
-        // events route to us.
-        {
-            let _s = crate::tel_span!("render").entered();
-            state.render_to_dib(self.hwnd, self.mem_dc, self.bits, self.width, self.height);
-        }
-        // Pixels handed to DWM (UpdateLayeredWindow) but not yet shown.
-        crate::tel_event!("first_ulw");
-        {
-            let _s = crate::tel_span!("show_focus").entered();
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(self.hwnd);
-        }
-        crate::tel_event!("shown");
-
-        // Install a low-level mouse hook to detect scroll events.
-        // Windows 10+'s "scroll inactive windows" routes WM_MOUSEWHEEL
-        // to the window under the cursor, bypassing our focused overlay.
-        // The hook intercepts wheel events globally and posts
-        // WM_SCROLL_DISMISS so the overlay cancels before the badges
-        // desync from the scrolled content.
-        SCROLL_HOOK_TARGET.with(|cell| cell.set(self.hwnd));
-        LAST_BUTTON_DOWN.with(|c| c.set(None));
-        let scroll_hook: Option<HHOOK> =
-            SetWindowsHookExW(WH_MOUSE_LL, Some(scroll_hook_proc), None, 0).ok();
-
-        // Modal pump: spin until the state flags `done`. After every
-        // dispatched message we re-render so live prefix-typing visibly
-        // hides non-matching badges. Clippy can't see through the
-        // wnd_proc indirection that flips `state.done`, so silence the
-        // "not mutated in the loop body" lint here.
-        let mut last_typed_len = state.session.typed().len();
-        let mut msg = MSG::default();
-        #[allow(clippy::while_immutable_condition)]
-        while !state.done {
-            let r = GetMessageW(&mut msg, None, 0, 0);
-            if r.0 == 0 || r.0 == -1 {
-                break;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            if state.done {
-                break;
-            }
-            if state.session.typed().len() != last_typed_len {
-                state.render_to_dib(self.hwnd, self.mem_dc, self.bits, self.width, self.height);
-                last_typed_len = state.session.typed().len();
-            }
-        }
-        crate::tel_event!("key_complete");
-
-        // Tear down the scroll hook before anything else so a stray
-        // WM_SCROLL_DISMISS can't arrive after we've snapshotted the
-        // result or started hiding the window.
-        if let Some(hook) = scroll_hook {
-            let _ = UnhookWindowsHookEx(hook);
-        }
-        SCROLL_HOOK_TARGET.with(|cell| cell.set(HWND(std::ptr::null_mut())));
-
-        // Snapshot the user's selection BEFORE any teardown. ShowWindow
-        // (SW_HIDE) on a focused window synchronously dispatches
-        // WM_KILLFOCUS through wnd_proc, and even with the `state.done`
-        // guard in the handler we don't want any future bookkeeping in
-        // there to risk overwriting `selected`. Read once, return that.
-        let result = state.selected.map(|index| PickResult {
-            index,
-            modifier: state.modifier,
-        });
-        if result.is_none() {
-            crate::telemetry::note_cancel(state.cancel.as_str());
-        }
-
-        // Hide first, then unbind the state pointer. The order matters
-        // because ShowWindow can pump a few WM_KILLFOCUS / WM_NCACTIVATE
-        // messages synchronously and we want them to find a still-valid
-        // state (so the wnd_proc handler short-circuits on `state.done`)
-        // rather than a null pointer it then has to special-case.
-        let _ = ShowWindow(self.hwnd, SW_HIDE);
-        SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-
-        Ok(result)
+    /// Draw `state` and hand it to DWM.
+    unsafe fn render(&mut self, state: &OverlayState) {
+        state.render_to_dib(self.hwnd, self.mem_dc, self.bits, self.width, self.height);
     }
 }
 
@@ -2845,15 +2750,7 @@ pub mod bench {
 
         /// Simulate the user having typed `prefix` (hides non-matching hints).
         pub fn set_typed(&mut self, prefix: &str) {
-            let labels = self.0.laid.iter().map(|h| h.label.clone()).collect();
-            self.0.session = PickSession::new(labels);
-            for c in prefix.chars() {
-                let key = PickKey::Char {
-                    os: Some(c),
-                    qwerty: Some(c),
-                };
-                self.0.session.on_key(key, PickModifier::None);
-            }
+            self.0.typed = prefix.to_owned();
         }
 
         /// The most common first letter among multi-letter labels: typing
@@ -3825,33 +3722,19 @@ mod cancel_reason_tests {
 
     #[test]
     fn focus_loss_soon_after_a_click_is_a_click() {
-        assert_eq!(focus_loss_reason(Some(0)), CancelReason::Click);
+        assert_eq!(focus_loss_reason(Some(0)), CancelBy::Click);
         assert_eq!(
             focus_loss_reason(Some(CLICK_TO_FOCUS_LOSS_MS)),
-            CancelReason::Click
+            CancelBy::Click
         );
     }
 
     #[test]
     fn focus_loss_without_a_recent_click_is_focus_lost() {
-        assert_eq!(focus_loss_reason(None), CancelReason::FocusLost);
+        assert_eq!(focus_loss_reason(None), CancelBy::FocusLost);
         assert_eq!(
             focus_loss_reason(Some(CLICK_TO_FOCUS_LOSS_MS + 1)),
-            CancelReason::FocusLost
+            CancelBy::FocusLost
         );
-    }
-
-    #[test]
-    fn reasons_are_whitelist_friendly_strings() {
-        for r in [
-            CancelReason::Esc,
-            CancelReason::Click,
-            CancelReason::FocusLost,
-            CancelReason::Wheel,
-            CancelReason::Quit,
-        ] {
-            let s = r.as_str();
-            assert!(!s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
-        }
     }
 }

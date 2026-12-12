@@ -492,7 +492,9 @@ impl<H> Machine<H> {
         }
     }
 
-    fn live_kind(&self) -> Option<PickKind> {
+    /// The picker whose search is running or whose labels show. A
+    /// hotkey for the same picker closes it rather than starting one.
+    pub fn live_kind(&self) -> Option<PickKind> {
         match &self.state {
             State::Searching(req) => Some(req.kind),
             State::Picking(p) => Some(p.req.kind),

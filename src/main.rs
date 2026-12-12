@@ -26,37 +26,21 @@ use std::process::ExitCode;
 // Everything below runs only in the Windows app; other targets build a
 // stub `main` (see `run_windows`), so these imports are Windows-only too.
 #[cfg(windows)]
-use jumpkey::app::{element_hints, ElementSource, Outcome, PreCheck, SearchRequest};
+use jumpkey::app::{Driver, Event};
 #[cfg(windows)]
-use jumpkey::config::ScopeMode;
-#[cfg(windows)]
-use jumpkey::scroll::{Chords, ExitReason, PickKind};
-#[cfg(windows)]
-use jumpkey::telemetry::Pick;
-#[cfg(windows)]
-use jumpkey::{tel_event, tel_record, tel_span};
-#[cfg(windows)]
-use jumpkey::{Config, HintEngine, HintOrder};
+use jumpkey::Config;
 
 #[cfg(windows)]
 use jumpkey::windows::{
     config_watcher::{self, WM_USER_RELOAD_CONFIG},
-    hotkey::{HotkeyAction, HotkeyConflict, Hotkeys},
+    hotkey::Hotkeys,
     ipc, notification,
-    overlay::{pick_hint, Hint, HintStyle},
-    scroll::{
-        indicator::Indicator,
-        session::{FollowUp, ScrollSession, StartError},
-    },
-    settings_window,
+    shell::{self, Handles, Runtime, Shell, UiaWorker, WM_USER_SCROLL, WM_USER_UIA},
     single_instance::InstanceGuard,
     startup,
     tray::{Tray, TrayCommand},
-    window_picker,
 };
 
-/// Parsed command-line flags. Hand-rolled so we don't pull in `clap` for
-/// a handful of options.
 #[derive(Debug, Default, Clone, Copy)]
 struct Cli {
     no_tray: bool,
@@ -207,6 +191,21 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
         }
     };
 
+    // The main thread joins the MTA: it drops UI Automation elements the
+    // worker found (a cancelled pick's results), and COM objects from the
+    // MTA may only be released by a thread in it. (Before the worker,
+    // the main thread joined it by creating its own UI Automation client.)
+    // SAFETY: first COM call on this thread; balanced by process exit.
+    let com = unsafe {
+        ::windows::Win32::System::Com::CoInitializeEx(
+            None,
+            ::windows::Win32::System::Com::COINIT_MULTITHREADED,
+        )
+    };
+    if com.is_err() {
+        tracing::warn!(error = ?com, "couldn't join the COM multithreaded apartment");
+    }
+
     // Hidden IPC window so a future `jumpkey --close` can find this
     // process and ask it to shut down. Held alive until the message
     // loop exits; dropping it destroys the window.
@@ -221,7 +220,7 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
     // A broken config.toml starts jumpkey on defaults but leaves the file
     // alone (nothing saves it unless the user does), and the user is told
     // just before hotkeys are registered (below).
-    let (mut config, startup_config_error) = match Config::try_load() {
+    let (config, startup_config_error) = match Config::try_load() {
         Ok(Some(cfg)) => {
             tracing::info!("loaded config from disk");
             (cfg, None)
@@ -239,15 +238,15 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
     // who hand-edit `[hints]` to switch presets don't have to delete the
     // stale `alphabet` field by hand. Settings dialog Save also writes
     // a resolved value, so this is just defence-in-depth.
-    let (hint_engine, engine_layout_id) = build_hint_engine(&config.hints, &config.keyboard);
-    let element_style = HintStyle::elements_from_config(&config.colors.element);
-    let window_style = HintStyle::windows_from_config(&config.colors.window);
+    let runtime = Runtime::new(&config);
 
-    let mut backend = jumpkey::windows::WindowsBackend::with_config(
+    // The search and the action run on the UI Automation worker; the
+    // pre-warm worker fills the same cache.
+    let cache = jumpkey::windows::shared_cache(
         config.performance.enable_caching,
         config.performance.cache_ttl_ms,
-        config.scope.max_elements,
-    )?;
+    );
+    let uia = UiaWorker::start(cache.clone(), config.scope.max_elements)?;
 
     // Phase 4: spin up the foreground-tracking pre-warm worker so the
     // hotkey path can serve from a hot cache. Held in a binding whose
@@ -260,22 +259,21 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
     let _telemetry = jumpkey::telemetry::start(jumpkey::telemetry::SessionInfo {
         scope: format!("{:?}", config.scope.mode),
         hint_order: format!("{:?}", config.hints.order),
-        alphabet_len: hint_engine.alphabet().len(),
+        alphabet_len: runtime.alphabet_len(),
         caching: config.performance.enable_caching,
         cache_ttl_ms: config.performance.cache_ttl_ms,
         max_elements: config.scope.max_elements,
     });
 
-    let _prewarm = match jumpkey::windows::prewarm::Prewarmer::start(
-        backend.cache_handle(),
-        config.scope.max_elements,
-    ) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            tracing::warn!(error = ?e, "prewarm worker unavailable; hotkeys will run cold");
-            None
-        }
-    };
+    let _prewarm =
+        match jumpkey::windows::prewarm::Prewarmer::start(cache.clone(), config.scope.max_elements)
+        {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(error = ?e, "prewarm worker unavailable; hotkeys will run cold");
+                None
+            }
+        };
 
     // Register hotkeys from config. Conflicts (e.g. another app already
     // owns the chord) are surfaced to the user but don't abort startup —
@@ -285,12 +283,12 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
     // A broken config.toml is reported first: it explains why the chords
     // (and everything else) are the defaults, which may also conflict.
     if let Some(e) = startup_config_error {
-        notify_config_error(&e, "Using default settings for now");
+        shell::notify_config_error(&e, "Using default settings for now");
     }
     let outcome = Hotkeys::register_from_config(&config.hotkeys)?;
-    let mut hotkeys = outcome.hotkeys;
+    let hotkeys = outcome.hotkeys;
     if !outcome.conflicts.is_empty() {
-        notify_hotkey_conflicts(&outcome.conflicts);
+        shell::notify_hotkey_conflicts(&outcome.conflicts);
     }
 
     // Hot-reload watcher. Best-effort: failure leaves jumpkey fully
@@ -299,6 +297,7 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
     // returns. The Settings dialog also triggers reload (without
     // depending on the watcher), so users on locked-down profiles
     // where filesystem watching fails still get hot-reload via Save.
+    // SAFETY: no preconditions.
     let main_thread_id = unsafe { GetCurrentThreadId() };
     let _config_watcher = match config_watcher::spawn(main_thread_id) {
         Ok(w) => w,
@@ -311,7 +310,7 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
     // The tray is opt-in via `--no-tray` and best-effort otherwise: if it
     // can't be created (e.g. headless CI, no Explorer shell) we still want
     // the hotkeys to work.
-    let mut tray = if cli.no_tray {
+    let tray = if cli.no_tray {
         tracing::info!("--no-tray: running without system tray icon");
         None
     } else {
@@ -372,28 +371,16 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
     };
     tracing::info!(autostart = cli.autostart, "startup complete");
 
-    let mut runtime = Runtime {
-        hint_engine,
-        engine_layout_id,
-        element_style,
-        window_style,
-        scope_mode: config.scope.mode,
-        hint_order: config.hints.order,
-    };
-
-    // Scroll mode (#54): at most one session, run from this loop (never a
-    // nested loop, so its hotkey toggles instead of queueing). The
-    // indicator window is created on first use and kept.
-    let mut scroll: Option<ScrollSession> = None;
-    let mut scroll_indicator: Option<Indicator> = None;
-    let mut scroll_motion = config.scroll;
-    // Actions queued by an ending scroll session (a pick hotkey pressed
-    // during scroll mode runs once the session is torn down).
-    let mut pending: Vec<HotkeyAction> = Vec::new();
+    let mut shell = Shell::new(config, runtime, hotkeys, tray, cache, uia);
+    let mut driver: Driver<Handles> = Driver::new();
 
     // Win32 message loop. `GetMessageW` is required on this thread for the
     // global-hotkey crate's hidden message window to receive `WM_HOTKEY`,
     // and for tray-icon's notification window to receive shell callbacks.
+    // Every message is followed by `Shell::pump`, which hands the pick
+    // machine whatever the message queued (keys, worker replies, hotkeys,
+    // tray clicks); the machine never blocks, so this stays the only loop
+    // apart from modal dialogs.
     let mut msg = MSG::default();
     loop {
         let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -405,53 +392,14 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
         // `telemetry` feature).
         jumpkey::telemetry::note_message(msg.message, msg.time);
 
-        // Custom thread message from the config-file watcher: re-read
-        // the file from disk and hot-apply. Skip Translate/Dispatch
-        // for thread messages — they have a NULL hwnd, so DispatchMessage
-        // would route them through DefWindowProc and waste cycles.
+        // Thread messages (NULL hwnd) are ours: DispatchMessage would
+        // only route them through DefWindowProc.
         if msg.hwnd.0.is_null() && msg.message == WM_USER_RELOAD_CONFIG {
-            tracing::info!("config-file change detected, reloading");
-            // A missing file means defaults (the user deleted it on
-            // purpose). A file that doesn't parse keeps the current
-            // settings: applying defaults would silently reset every
-            // live setting on a typo or a half-written file (review #8).
-            match Config::try_load() {
-                Ok(loaded) => {
-                    let new_config = loaded.unwrap_or_default();
-                    if new_config != config {
-                        apply_config(
-                            &new_config,
-                            &mut config,
-                            &mut runtime,
-                            &mut backend,
-                            &mut hotkeys,
-                            tray.as_mut(),
-                            /* announce = */ true,
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = ?e, "config file is invalid; keeping current settings");
-                    notify_config_error(&e, "Keeping your previous settings");
-                }
-            }
-            continue;
-        }
-
-        // Scroll mode's hook thread or discovery worker queued something.
-        if msg.hwnd.0.is_null() && msg.message == WM_USER_SCROLL {
-            if let Some(session) = scroll.as_mut() {
-                if let Some((reason, follow)) = session.on_wake(scroll_indicator.as_ref()) {
-                    if let Some(s) = scroll.take() {
-                        s.end(reason, scroll_indicator.as_ref());
-                    }
-                    pending.extend(follow.map(|f| match f {
-                        FollowUp::Pick(PickKind::Element) => HotkeyAction::PickElement,
-                        FollowUp::Pick(PickKind::Window) => HotkeyAction::PickWindow,
-                        FollowUp::Settings => HotkeyAction::OpenSettings,
-                    }));
-                }
-            }
+            shell.reload_config();
+        } else if msg.hwnd.0.is_null() && msg.message == WM_USER_SCROLL {
+            shell.scroll_wake(&mut driver);
+        } else if msg.hwnd.0.is_null() && msg.message == WM_USER_UIA {
+            // A worker reply: `pump` takes it.
         } else {
             unsafe {
                 let _ = TranslateMessage(&msg);
@@ -459,88 +407,8 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
             }
         }
 
-        let mut actions = std::mem::take(&mut pending);
-        actions.extend(hotkeys.poll_actions());
-        for action in actions {
-            // Any hotkey that reaches here while scroll mode is on ends it
-            // first. (The hook normally swallows jumpkey's chords and ends
-            // the session itself; this covers a chord that slipped through
-            // to RegisterHotKey.)
-            if let Some(session) = scroll.take() {
-                let reason = match action {
-                    HotkeyAction::ScrollMode => ExitReason::Hotkey,
-                    HotkeyAction::OpenSettings => ExitReason::Settings,
-                    _ => ExitReason::Pick,
-                };
-                session.end(reason, scroll_indicator.as_ref());
-                if action == HotkeyAction::ScrollMode {
-                    continue;
-                }
-            } else if action == HotkeyAction::ScrollMode {
-                scroll = start_scroll(&config, main_thread_id, &mut scroll_indicator);
-                continue;
-            }
-            match action {
-                HotkeyAction::OpenSettings => match open_settings(&config) {
-                    Ok(Some(new_config)) => {
-                        apply_config(
-                            &new_config,
-                            &mut config,
-                            &mut runtime,
-                            &mut backend,
-                            &mut hotkeys,
-                            tray.as_mut(),
-                            /* announce = */ true,
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::error!(error = ?e, "settings window failed");
-                        notification::error("Couldn't open Settings", &format!("{e}"));
-                    }
-                },
-                _ => {
-                    if let Err(e) = dispatch_hotkey(action, &mut backend, &mut runtime, &config) {
-                        tracing::error!(?action, error = ?e, "hotkey handler failed");
-                        notification::error(
-                            "jumpkey: action failed",
-                            &format!("{action:?} failed:\n{e}\n\nSee log for details."),
-                        );
-                    }
-                }
-            }
-        }
-
-        // `[scroll]` hot-reload reaches a running session too.
-        if config.scroll != scroll_motion {
-            scroll_motion = config.scroll;
-            if let Some(s) = &scroll {
-                s.set_motion(scroll_motion.motion());
-            }
-        }
-
-        let tray_cmds: Vec<TrayCommand> =
-            tray.as_ref().map(|t| t.poll_commands()).unwrap_or_default();
-        for cmd in tray_cmds {
+        for cmd in shell.pump(&mut driver) {
             match cmd {
-                TrayCommand::OpenSettings => match open_settings(&config) {
-                    Ok(Some(new_config)) => {
-                        apply_config(
-                            &new_config,
-                            &mut config,
-                            &mut runtime,
-                            &mut backend,
-                            &mut hotkeys,
-                            tray.as_mut(),
-                            /* announce = */ true,
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::error!(error = ?e, "settings window failed");
-                        notification::error("Couldn't open Settings", &format!("{e}"));
-                    }
-                },
                 TrayCommand::ViewLog => {
                     #[cfg(not(debug_assertions))]
                     {
@@ -562,414 +430,15 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
                     tracing::info!("quit requested from tray");
                     unsafe { PostQuitMessage(0) };
                 }
+                // `pump` turns it into a command.
+                TrayCommand::OpenSettings => {}
             }
         }
     }
 
-    Ok(())
-}
-
-/// Per-process configuration that the picker handlers need. Built once at
-/// startup from [`Config`] so repeated invocations don't re-parse strings.
-#[cfg(windows)]
-struct Runtime {
-    hint_engine: HintEngine,
-    /// Windows layout the engine's alphabet was resolved against (see
-    /// [`refresh_engine_for_layout`]).
-    engine_layout_id: isize,
-    element_style: HintStyle,
-    window_style: HintStyle,
-    /// Which set of windows the element picker enumerates. Driven by
-    /// `[scope]` in `config.toml`; defaults to active-window for
-    /// backwards-compatible v0.3.0 behaviour.
-    scope_mode: ScopeMode,
-    /// Which point the shortest element labels radiate out from.
-    /// Driven by `hints.order` in `config.toml`.
-    hint_order: HintOrder,
-}
-
-/// Hot-apply a freshly loaded [`Config`] to every live subsystem
-/// without restarting the process. Called from both the Settings
-/// dialog Save handler and the [`config_watcher`]'s file-change
-/// thread message; both code paths converge here so the apply logic
-/// stays in one place.
-///
-/// Steps, in dependency order:
-///   1. Resolve the alphabet from the preset+modifiers and rebuild
-///      the [`HintEngine`].
-///   2. Rebuild the element / window [`HintStyle`]s (colors, opacity,
-///      leader pref).
-///   3. Push the new scope mode into [`Runtime`].
-///   4. Push cache + max-elements into the [`WindowsBackend`] without
-///      reconstructing it (the UIA client is expensive to recreate).
-///   5. Tear down the old [`Hotkeys`] *before* registering the new
-///      ones — the OS hotkey table is per-process so re-registering
-///      the same chord on top of itself would otherwise fail.
-///   6. Update the registry "launch at startup" entry to match.
-///   7. Replace the cached `Config` so subsequent Settings opens see
-///      the current state, not the stale one we loaded at startup.
-///
-/// `announce` controls whether a "Settings applied" toast fires;
-/// pass `false` for silent reloads (e.g. on first paint).
-#[cfg(windows)]
-fn apply_config(
-    new_config: &Config,
-    cached: &mut Config,
-    runtime: &mut Runtime,
-    backend: &mut jumpkey::windows::WindowsBackend,
-    hotkeys: &mut Hotkeys,
-    tray: Option<&mut Tray>,
-    announce: bool,
-) {
-    let (engine, layout_id) = build_hint_engine(&new_config.hints, &new_config.keyboard);
-    runtime.hint_engine = engine;
-    runtime.engine_layout_id = layout_id;
-    runtime.element_style = HintStyle::elements_from_config(&new_config.colors.element);
-    runtime.window_style = HintStyle::windows_from_config(&new_config.colors.window);
-    runtime.scope_mode = new_config.scope.mode;
-    runtime.hint_order = new_config.hints.order;
-
-    backend.reconfigure_cache(
-        new_config.performance.enable_caching,
-        new_config.performance.cache_ttl_ms,
-    );
-    backend.set_max_elements_global(new_config.scope.max_elements);
-
-    // Drop the old Hotkeys *before* trying to register the new ones.
-    // Windows' RegisterHotKey is per-process, so replacing
-    // Ctrl+Shift+Space (old) with Ctrl+Shift+Space (new) would fail
-    // on the `register` call if the old chord was still alive at the
-    // moment of attempt. The empty-Hotkeys placeholder either built
-    // here or already in `*hotkeys` keeps the type intact between
-    // the drop and the new assignment.
-    if let Ok(empty) = Hotkeys::new() {
-        let _drop_old = std::mem::replace(hotkeys, empty);
-        // _drop_old goes out of scope at the end of this `if let`,
-        // releasing every chord it was holding.
-    }
-    match Hotkeys::register_from_config(&new_config.hotkeys) {
-        Ok(outcome) => {
-            *hotkeys = outcome.hotkeys;
-            if !outcome.conflicts.is_empty() {
-                notify_hotkey_conflicts(&outcome.conflicts);
-            }
-        }
-        Err(e) => {
-            tracing::error!(error = ?e, "re-registering hotkeys after reload failed");
-            notification::error(
-                "jumpkey: hotkey reload failed",
-                &format!(
-                    "{e}\n\nThe previous chords are no longer active. Open Settings to retry."
-                ),
-            );
-        }
-    }
-
-    // Best-effort: a registry write failure here is non-fatal;
-    // everything else has already taken effect in-process.
-    if let Err(e) = startup::set_enabled(new_config.startup.launch_at_startup) {
-        tracing::warn!(error = ?e, "couldn't sync launch-at-startup registry entry");
-    }
-
-    if let Some(tray) = tray {
-        tray.update_labels(&new_config.hotkeys);
-    }
-
-    *cached = new_config.clone();
-
-    if announce {
-        notification::info(
-            "Settings applied",
-            "Your changes are live now — no restart needed.",
-        );
-    }
-}
-
-/// Common path for "we just registered hotkeys and one or more
-/// failed". Surfacing through a notification rather than the log
-/// matters because the failure is otherwise silent — the user just
-/// sees their chord doing nothing.
-#[cfg(windows)]
-fn notify_hotkey_conflicts(conflicts: &[HotkeyConflict]) {
-    let body = conflicts
-        .iter()
-        .map(|c| format!("• {} ({}): {}", c.action, c.chord, c.reason))
-        .collect::<Vec<_>>()
-        .join("\n");
-    notification::warn(
-        "jumpkey: hotkey conflict",
-        &format!(
-            "Some hotkeys couldn't be registered:\n\n{body}\n\n\
-            Open Settings to choose a different chord."
-        ),
-    );
-}
-
-/// Tell the user `config.toml` couldn't be read. `outcome` says what
-/// jumpkey does instead ("Keeping your previous settings", …). The
-/// error text comes from the TOML parser and names the line and column.
-#[cfg(windows)]
-fn notify_config_error(error: &anyhow::Error, outcome: &str) {
-    notification::warn(
-        "jumpkey: config.toml has an error",
-        &format!("{error:#}\n\n{outcome}. Fix the file and save it again to apply it."),
-    );
-}
-
-/// Open the Settings dialog, capturing the user's keyboard layout first
-/// while their app is still in front (so the dialog's "Auto" entry and
-/// the alphabet it saves reflect the layout they're actually using).
-#[cfg(windows)]
-fn open_settings(config: &Config) -> anyhow::Result<Option<Config>> {
-    jumpkey::windows::keyboard_layout::capture_active_layout();
-    settings_window::show(config)
-}
-
-/// Resolve the keyboard layout, build the alphabet through it, and
-/// construct the [`HintEngine`]. Returns the engine plus the id of the
-/// Windows layout it was built against.
-#[cfg(windows)]
-///
-/// Uses the most recently captured layout rather than re-reading the
-/// foreground window: this also runs after Settings → Save, when jumpkey's
-/// own window is in front and Windows may report a stale layout. The
-/// hotkey path captures fresh first (see [`refresh_engine_for_layout`]).
-fn build_hint_engine(
-    hints: &jumpkey::config::HintConfig,
-    keyboard: &jumpkey::config::KeyboardConfig,
-) -> (HintEngine, isize) {
-    let layout_id = jumpkey::windows::keyboard_layout::last_layout_id();
-    let detected = match keyboard.layout {
-        jumpkey::LayoutChoice::Auto => jumpkey::windows::keyboard_layout::detect(),
-        _ => None,
-    };
-    let layout = jumpkey::Layout::resolve(keyboard.layout, detected);
-    let alphabet = jumpkey::alphabet_presets::build_alphabet_for(hints, &layout, keyboard.geometry);
-    tracing::debug!(%alphabet, "hint alphabet resolved");
-    // Finger per alphabet character, via the key the user actually presses.
-    let fingers = alphabet
-        .chars()
-        .map(|c| {
-            layout
-                .typing_key(c)
-                .map_or(&[][..], |k| keyboard.geometry.fingers(k))
-        })
-        .collect();
-    let engine = HintEngine::with_strategy(&alphabet, hints.strategy)
-        .with_min_singles(hints.min_singles)
-        .with_key_rule(hints.consecutive_keys, fingers);
-    (engine, layout_id)
-}
-
-/// Capture the current Windows layout (the overlay translates keystrokes
-/// through it) and, in `auto` layout mode, rebuild the engine if the user
-/// switched layouts since it was built, so the labels stay typeable.
-#[cfg(windows)]
-fn refresh_engine_for_layout(runtime: &mut Runtime, config: &Config) {
-    let span = tel_span!("refresh_layout", rebuilt = false).entered();
-    let current = jumpkey::windows::keyboard_layout::capture_active_layout();
-    if config.keyboard.layout != jumpkey::LayoutChoice::Auto || current == runtime.engine_layout_id
-    {
-        return;
-    }
-    tel_record!(span, "rebuilt", true);
-    let (engine, id) = build_hint_engine(&config.hints, &config.keyboard);
-    tracing::info!("keyboard layout changed; rebuilt hint alphabet");
-    runtime.hint_engine = engine;
-    runtime.engine_layout_id = id;
-}
-
-#[cfg(windows)]
-fn dispatch_hotkey(
-    action: HotkeyAction,
-    backend: &mut jumpkey::windows::WindowsBackend,
-    runtime: &mut Runtime,
-    config: &Config,
-) -> anyhow::Result<()> {
-    let kind = match action {
-        HotkeyAction::PickElement => "element",
-        HotkeyAction::PickWindow => "window",
-        // Handled separately in the main loop.
-        HotkeyAction::OpenSettings | HotkeyAction::ScrollMode => return Ok(()),
-    };
-    // Root of this press's telemetry trace (no-op without the feature);
-    // written when it drops at the end of this function.
-    let pick = Pick::begin(kind, &runtime.scope_mode);
-    refresh_engine_for_layout(runtime, config);
-    match action {
-        HotkeyAction::PickElement => handle_pick_element(backend, runtime, &pick),
-        HotkeyAction::PickWindow => handle_pick_window(runtime, &pick),
-        HotkeyAction::OpenSettings | HotkeyAction::ScrollMode => Ok(()),
-    }
-}
-
-/// Thread message from scroll mode's hook thread and discovery worker:
-/// effects or areas are queued (`WM_USER + 1` is the config reload).
-#[cfg(windows)]
-const WM_USER_SCROLL: u32 = ::windows::Win32::UI::WindowsAndMessaging::WM_USER + 2;
-
-/// Start a scroll mode session on the foreground window, or explain why
-/// not.
-#[cfg(windows)]
-fn start_scroll(
-    config: &Config,
-    main_thread_id: u32,
-    indicator: &mut Option<Indicator>,
-) -> Option<ScrollSession> {
-    if indicator.is_none() {
-        match Indicator::new() {
-            Ok(i) => *indicator = Some(i),
-            Err(e) => tracing::warn!(error = ?e, "scroll indicator unavailable"),
-        }
-    }
-    let chord = |s: &str| jumpkey::windows::hotkey::chord_from_str(s).ok();
-    let chords = Chords {
-        scroll: chord(&config.hotkeys.scroll_mode),
-        pick_element: chord(&config.hotkeys.pick_element),
-        pick_window: chord(&config.hotkeys.pick_window),
-        open_settings: chord(&config.hotkeys.open_settings),
-    };
-    match ScrollSession::start(
-        chords,
-        config.scroll.motion(),
-        main_thread_id,
-        WM_USER_SCROLL,
-    ) {
-        Ok(s) => Some(s),
-        Err(StartError::NoTarget) => None,
-        Err(StartError::Elevated) => {
-            notification::info(
-                "Scroll mode",
-                "Scroll mode doesn't work in windows running as administrator.",
-            );
-            None
-        }
-        Err(StartError::Failed(e)) => {
-            tracing::error!(error = ?e, "scroll mode failed to start");
-            notification::error("jumpkey: scroll mode failed", &format!("{e}"));
-            None
-        }
-    }
-}
-
-#[cfg(windows)]
-fn handle_pick_element(
-    backend: &mut jumpkey::windows::WindowsBackend,
-    runtime: &Runtime,
-    pick: &Pick,
-) -> anyhow::Result<()> {
-    // Capture focus / cursor / active monitor once so the search and
-    // label ordering agree even if focus moves during the UIA walk.
-    let ctx = {
-        let _s = tel_span!("capture_ctx").entered();
-        jumpkey::windows::capture_context()
-    };
-    let req = SearchRequest {
-        scope: runtime.scope_mode,
-        ctx,
-    };
-    tel_event!("enum_start");
-    let mut snapshot = backend.search(&req)?;
-    tel_event!("elements_ready");
-    pick.count(snapshot.len());
-    if snapshot.is_empty() {
-        pick.outcome("empty");
-        tracing::info!("no interactable elements in foreground window");
-        return Ok(());
-    }
-
-    // Reorder so the shortest labels land nearest the configured anchor
-    // (window center / cursor). Each element keeps its slot, so the
-    // label at index `i` still reaches element `i` after the sort.
-    {
-        let _s = tel_span!("sort", n = snapshot.len()).entered();
-        if let Some(anchor) = jumpkey::app::hint_anchor(
-            runtime.hint_order,
-            runtime.scope_mode,
-            &ctx,
-            snapshot.elements(),
-        ) {
-            snapshot.sort_by_proximity(anchor);
-        }
-    }
-
-    let hints: Vec<Hint> = {
-        let _s = tel_span!("labels", n = snapshot.len()).entered();
-        let labels = runtime.hint_engine.generate(snapshot.len());
-        element_hints(snapshot.elements(), &labels)
-    };
-    tel_event!("labels_ready");
-    tracing::info!(count = hints.len(), "showing element overlay");
-
-    match pick_hint(hints, runtime.element_style)? {
-        Some(result) => {
-            pick.outcome("picked");
-            // Giving up the snapshot is the only way to get an element
-            // `perform` accepts: the one whose label was just typed.
-            let chosen = snapshot
-                .choose(result.index)
-                .ok_or_else(|| anyhow::anyhow!("picked label has no element"))?;
-            // Modifier held at commit time picks the action variant.
-            // Ctrl + letter → double-click, Shift + letter → right-click
-            // (context menu), no modifier → the standard UIA invoke path.
-            let action = result.modifier.element_action();
-            pick.modifier(result.modifier.as_str());
-            tracing::info!(
-                id = ?chosen.element().id,
-                role = ?chosen.element().role,
-                modifier = ?result.modifier,
-                ?action,
-                "element selected — performing"
-            );
-            let outcome = {
-                let span = tel_span!(
-                    "perform",
-                    action = ?action,
-                    invoke_path = tracing::field::Empty,
-                    ok = tracing::field::Empty
-                )
-                .entered();
-                let outcome = backend.perform(&chosen, &action, PreCheck::Skip);
-                tel_record!(span, "ok", outcome.is_done());
-                outcome
-            };
-            tel_event!("action_done");
-            if let Outcome::Failed(error) = &outcome {
-                tracing::warn!(%error, "perform failed");
-            }
-        }
-        None => {
-            pick.outcome("cancelled");
-            tracing::info!("element overlay cancelled");
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn handle_pick_window(runtime: &Runtime, pick: &Pick) -> anyhow::Result<()> {
-    let windows = window_picker::enumerate_visible()?;
-    pick.count(windows.len());
-    if windows.is_empty() {
-        pick.outcome("empty");
-        tracing::info!("no visible top-level windows");
-        notification::info("jumpkey", "No visible windows to pick from.");
-        return Ok(());
-    }
-    tracing::info!(count = windows.len(), "showing window overlay");
-
-    match window_picker::pick_with(windows, &runtime.hint_engine, runtime.window_style)? {
-        Some(chosen) => {
-            pick.outcome("picked");
-            tracing::info!(title = %chosen.title, "window selected — focusing");
-            window_picker::focus(chosen.hwnd)?;
-            tel_event!("action_done");
-        }
-        None => {
-            pick.outcome("cancelled");
-            tracing::info!("window overlay cancelled");
-        }
-    }
+    // Close whatever is open (labels, scroll mode) and write every
+    // pick's record.
+    driver.handle(Event::Quit, &mut shell);
     Ok(())
 }
 

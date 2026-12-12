@@ -20,6 +20,7 @@ pub mod overlay;
 pub mod prewarm;
 pub mod scroll;
 pub mod settings_window;
+pub mod shell;
 pub mod single_instance;
 pub mod startup;
 pub mod tray;
@@ -312,6 +313,12 @@ impl SlotTable for UiaElements {
 /// The handle table of a Windows snapshot.
 pub type UiaHandle = Arc<UiaElements>;
 
+/// A new, empty element cache for the search path and the pre-warm
+/// worker to share.
+pub fn shared_cache(enable_caching: bool, cache_ttl_ms: u64) -> SharedCache {
+    Arc::new(Mutex::new(CacheManager::new(cache_ttl_ms, enable_caching)))
+}
+
 /// The cache the hotkey path and the pre-warm worker share.
 pub type SharedCache = Arc<Mutex<CacheManager<WindowWalk>>>;
 
@@ -441,9 +448,10 @@ impl WindowsBackend {
         cache_ttl_ms: u64,
         max_elements_global: usize,
     ) -> anyhow::Result<Self> {
-        let cache: SharedCache =
-            Arc::new(Mutex::new(CacheManager::new(cache_ttl_ms, enable_caching)));
-        Self::with_shared_cache(cache, max_elements_global)
+        Self::with_shared_cache(
+            shared_cache(enable_caching, cache_ttl_ms),
+            max_elements_global,
+        )
     }
 
     /// Construct a backend whose `CacheManager` is shared with another

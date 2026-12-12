@@ -14,6 +14,63 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-12: search on a worker, pick state machine (roadmap step 6, PR 2b)
+
+**Verdict: same speed, and the main thread no longer stalls on the
+search.** Hotkeys now close a pick instead of queueing.
+
+- **Builds:** A = `eb99191` (main), B = PR 2b (`feat/step6-shell`,
+  uncommitted build). Release with `telemetry`; B writes schema 2.
+- **Command:** `pick-bench --preset baseline --exe-a … --exe-b …`
+  (`131559-ab-step6-pr2b`): every scenario × three patterns,
+  active-window scope, 30 presses per build in alternating blocks of 5.
+
+**A/B, hotkey → visible p50:** 28 of 30 rows within noise (median
+|difference| 1.5 %). The two outside it are `repeat-press:300` rows
+going opposite ways (form −6.7 ms, terminal-split +5.0 ms). Those rows
+alternate cache hit (~14 ms) and miss (~28 ms), so the median lands in
+either mode; means agree (all repeat-press rows 61.3 vs 61.6 ms, every
+scenario within ±1.6 ms but edge-dense-list +3.2 ms on 115). No
+timeouts on either. jumpkey CPU per press 40.6 vs 40.9 ms. Esc → hidden
+unchanged.
+
+**Main thread stalls (`main_block_us_max`, hotkey → hidden):**
+
+| Scenario (switch-then-press:300) | A p50 | B p50 |
+|---|---|---|
+| long-feed | 211.9 | 25.2 |
+| dense-list | 145.7 | 23.8 |
+| edge-dense-list | 141.3 | 13.8 |
+| explorer-folder | 83.6 | 20.3 |
+| vscode-repo | 69.9 | 24.3 |
+| terminal-split | 14.2 | 10.0 |
+
+All presses: p95 209 → 30 ms, max 272 → 36 ms. The plan's target was
+under 20 ms; what's left is drawing the labels, which stays on the main
+thread (span p50: `render` 19.4, `show_focus` 5.4, `overlay_state`
+1.2 ms), not the search.
+
+**The hop to the worker costs microseconds:** `search_queue_us` p50
+15 µs (p95 73, max 228); `reply_us` p50 18 µs (p95 220 µs, max 3.6 ms);
+elements_ready → labels_ready 0.05 → 0.09 ms. labels_ready → first_ulw
+and first_ulw → shown unchanged (20.6 and 5.4 ms).
+
+**Live checks** (`130803-check-step6-pr2b`, 10 repeats):
+`toggle` and `toggle-during-search` 0/10 → 10/10; everything else as
+on main (`focus-kept`, `menu-win32` still fail until PR 4). `rapid-x3`
+showed open → closed by the hotkey → open with nothing queued, but the
+check expected the second press to land during the search; on the small
+check page the first labels are already up by then. The check now
+accepts one or two overlays as long as one is open at the end and
+nothing follows Esc: 10/10 on B, and main still fails it (queued
+presses leave labels up after Esc). 150 schema-2 records, none
+incomplete, no dropped fields; `cancel_by = hotkey` 30 times.
+
+Idle CPU was measured once per build (0.45 vs 0.05 % of a core), too
+few samples to read anything into.
+
+---
+
 ## 2026-12-12: pick flow on snapshots (roadmap step 6, PR 1b)
 
 **Verdict: no change anyone can see, once a cache race was fixed.**

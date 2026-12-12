@@ -43,7 +43,7 @@ telemetry: pick element 1062.4 ms (picked): refresh_layout 0.0, capture_ctx 0.0,
 ## Records
 
 One JSON object per line. Every record has `record` (its kind),
-`schema` (format version, currently 1) and `session` (random id per
+`schema` (format version, currently 2) and `session` (random id per
 jumpkey run). `bench/schema-example.jsonl` has one example of each; a
 test checks the real output against it.
 
@@ -62,16 +62,22 @@ Written once at startup.
 
 ### `pick`
 
-One per hotkey press of the element picker (`attributes.kind =
-"element"`) or window picker (`"window"`), written when the press is
-fully handled (after the action ran, or after Esc).
+One per pick of the element picker (`attributes.kind = "element"`) or
+window picker (`"window"`), from its hotkey until it ends (after the
+action ran, or after Esc). A hotkey that closes the labels showing
+doesn't start a pick, so it has no record of its own.
+
+Since schema 2 the search and the action run on a worker thread
+(`jumpkey-uia`); the main thread only shows the labels and reads the
+keys. The worker's spans are in the same record, with their own
+`thread`.
 
 | Field | Meaning |
 |---|---|
 | `trace_id`, `seq` | Ids within the session. |
 | `start_unix_nano`, `start_qpc` | When the handler started. `start_qpc` is a raw system-wide QPC value, comparable with the harness's QPC timestamps. |
-| `dur_us` | Handler start → end, including the time the overlay waited for your keys. |
-| `thread`, `cpu_cycles`, `cpu_us` | Thread id and CPU used by the handler thread while the pick was running (inclusive of child spans on that thread). |
+| `dur_us` | Hotkey handled → pick ended, including the time the labels waited for your keys. |
+| `thread`, `cpu_cycles`, `cpu_us` | The main thread's id and the CPU it used on this pick (inclusive of its child spans). Schema 1 counted the search too, which then ran on the main thread; from schema 2 the worker's CPU is in its own spans (`search_job`, `perform`). |
 | `attributes` | See below. |
 | `events` | Milestones: `{name, t_us, span}`, `t_us` relative to `start_qpc` (negative for `hotkey`, which happened before the handler started). |
 | `spans` | Child spans: `{id, parent, name, start_us, dur_us, thread, cpu_cycles, cpu_us, attributes}`. The root is id 0. |
@@ -86,11 +92,14 @@ fully handled (after the action ran, or after Esc).
 | `kind` | `element` or `window`. |
 | `scope` | Scope mode at the time. |
 | `count` | Hints shown. |
-| `outcome` | `picked`, `cancelled`, `empty` (nothing to show) or `error`. |
-| `cancel_by` | Only when `outcome` is `cancelled`: how the overlay was closed. `esc`: Esc pressed. `click`: focus moved away within 1 s of a mouse button press (a click outside the badges). `focus_lost`: focus moved away with no recent click (Alt+Tab, the Windows key, another window taking focus). `wheel`: the mouse wheel was turned. `quit`: jumpkey's message loop ended. `unknown`: none of these was recorded. |
+| `outcome` | `picked`, `cancelled`, `empty` (nothing to show), `error` (the search or the overlay failed), or `interrupted` (jumpkey exited while the action ran). |
+| `cancel_by` | Only when `outcome` is `cancelled`: how the pick was closed, while searching or while the labels showed. `esc`: Esc pressed. `click`: focus moved away within 1 s of a mouse button press (a click outside the badges). `focus_lost`: focus moved away with no recent click (Alt+Tab, the Windows key, another window taking focus). `wheel`: the mouse wheel was turned. `hotkey`: the same picker's hotkey again. `other_hotkey`: another of jumpkey's hotkeys (the other picker, scroll mode, Settings), which then runs. `quit`: jumpkey exited. |
 | `modifier` | Modifier on the completing keystroke: `none`, `ctrl`, `shift` (element picker). |
 | `keystrokes`, `backspaces` | Characters typed and backspaces pressed in the overlay. |
-| `hotkey_source` | `message`: `WM_HOTKEY` was seen by the main loop and `queue_ms` / the `hotkey` milestone are exact. `dispatch`: it arrived through another message loop (Settings, an open overlay), so the `hotkey` milestone is the handler start. |
+| `from_cache` | The search was served from the element cache. |
+| `search_queue_us` | How long the search waited for the worker (it runs one job at a time; a cancelled pick's search still finishes first). Element picker only, when the search finished. |
+| `reply_us` | How long the search's result waited for the main loop. |
+| `hotkey_source` | `message`: `WM_HOTKEY` was seen by the main loop and `queue_ms` / the `hotkey` milestone are exact. `dispatch`: the pick started some other way (a pick hotkey pressed in scroll mode), so the `hotkey` milestone is when it was handled. |
 | `queue_ms` | How long `WM_HOTKEY` waited in the queue before the main loop got it. |
 | `since_foreground_change_ms` | Time since a different window last came to the front. Focus returning to the same window (e.g. when the overlay closes) doesn't count as a change. Absent until the first change after startup. |
 | `since_last_pick_ms` | Time since the previous press finished. Absent for the first press. |
@@ -119,6 +128,8 @@ milestones. Attributes:
 |---|---|---|
 | `refresh_layout` | Checking the keyboard layout, rebuilding the alphabet if it changed. | `rebuilt` |
 | `capture_ctx` | Snapshot of foreground window, cursor, monitor. | |
+| `search_job` | The search on the worker thread (parent of `enumerate`). | `queue_us` |
+| `enum_windows` | Listing top-level windows for the window picker (main thread). | |
 | `enumerate` | Finding the elements (all scopes). | `cache` (`miss`, `hit`, `hit_rejected` = only the pre-warm worker's entry was fresh, so the window was walked again; active-window scope only), `collected` |
 | `list_windows` | Listing and planning top-level windows (multi-window scopes). | `candidates`, `planned` |
 | `parallel_walks` | Walking other apps' windows on worker threads. | `groups` |
@@ -131,7 +142,7 @@ milestones. Attributes:
 | `overlay_state` | Laying out and preparing the hints. | `n` |
 | `render` | Drawing the first frame and handing it to Windows. | |
 | `show_focus` | Showing the overlay and taking keyboard focus. | |
-| `perform` | Running the chosen action. | `action`, `invoke_path`, `ok` |
+| `perform` | Running the chosen action, on the worker thread. | `action`, `queue_us`, `invoke_path`, `ok` |
 
 Span names and attributes may change as the code changes (bump `schema`
 when one is renamed or removed). The milestones below are the stable
@@ -146,13 +157,13 @@ analysis scripts treat a missing milestone as an error.
 | Milestone | Element picker | Window picker | Meaning |
 |---|---|---|---|
 | `hotkey` | ✓ | ✓ | The main loop received `WM_HOTKEY` (see `hotkey_source`). |
-| `enum_start` | ✓ | | Element search starts. |
-| `elements_ready` | ✓ | | Elements found. |
-| `labels_ready` | ✓ | | Labels assigned. |
+| `enum_start` | ✓ | | Element search sent to the worker. |
+| `elements_ready` | ✓ | | Elements found (on the worker; `reply_us` later the main thread has them). |
+| `labels_ready` | ✓ | ✓ | Labels assigned (the window picker has it from schema 2). |
 | `first_ulw` | ✓ | ✓ | First frame handed to Windows (`UpdateLayeredWindow`), not yet visible. |
 | `shown` | ✓ | ✓ | Overlay shown and focused. |
 | `key_complete` | ✓ | ✓ | Label completed or Esc pressed. |
-| `action_done` | ✓ | ✓ | Action finished (only when something was picked). |
+| `action_done` | ✓ | ✓ | Action finished (only when something was picked; on the worker for elements). |
 
 `elements_ready`, `labels_ready` are absent when nothing was found
 (`outcome = "empty"`).
@@ -161,8 +172,9 @@ analysis scripts treat a missing milestone as an error.
 
 The telemetry layer keeps number and true/false fields, and string
 fields only from a short whitelist (`kind`, `scope`, `outcome`,
-`modifier`, `cache`, `action`, `invoke_path`, `hotkey_source`,
-`process.executable.name`, `milestone`), cut to 64 characters. Any other
+`cancel_by`, `first_from`, `exit_by`, `modifier`, `cache`, `action`,
+`invoke_path`, `hotkey_source`, `process.executable.name`,
+`milestone`), cut to 64 characters. Any other
 string field (a title, an element name) is dropped and counted in
 `dropped_fields`. Window handles are compared in memory
 (`same_window_as_last_pick`) but never written.
@@ -191,8 +203,11 @@ tel_event!("elements_ready");
 
 - Declare fields you'll record later as `tracing::field::Empty`.
 - Work on another thread needs an explicit parent: capture
-  `tel_current!()` before handing off, then
-  `tel_span!(parent: &parent, "name")` on the worker.
+  `tel_current!()` (or a pick's `PickTrace::span()`) before handing
+  off, then `tel_span!(parent: &parent, "name")` on the worker.
+- On the main thread, enter the pick's trace (`PickTrace::enter`)
+  around work for that pick: picks overlap (a hotkey can start one
+  while another's action runs), so the current span isn't enough.
 - New string fields must be added to the whitelist (`STRING_FIELDS` in
   `src/telemetry/layer.rs`), and must never hold user content.
 - Update `bench/schema-example.jsonl` when adding record-level or root

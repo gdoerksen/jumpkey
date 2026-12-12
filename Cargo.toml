@@ -59,6 +59,9 @@ windows = { version = "0.58", features = [
     # Gates ID2D1RenderTarget::CreateSolidColorBrush (brush transform type).
     "Foundation_Numerics",
     "Win32_System_LibraryLoader",
+    # CoInitializeEx: the main thread joins the MTA explicitly, since it
+    # releases UI Automation elements the worker found (src/windows/shell.rs).
+    "Win32_System_Com",
     "Win32_System_Threading",
     # QPC, process memory, power plan and RAM: used by the `telemetry`
     # feature (src/telemetry/), declared unconditionally (no runtime cost).

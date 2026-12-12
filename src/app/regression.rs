@@ -263,13 +263,19 @@ mod through_the_machine {
     impl Ports<Names> for SyncPorts {
         fn apply(&mut self, effect: Effect<Names>) -> Option<Event<Names>> {
             match effect {
-                Effect::BeginSearch(req) => self.run(Job::search(&req)),
+                Effect::BeginSearch(req) => self.run(Job::search(&req, tracing::Span::none())),
                 Effect::Perform {
                     req,
                     chosen,
                     action,
                     ..
-                } => self.run(Job::perform(req, chosen, action, PreCheck::Skip)),
+                } => self.run(Job::perform(
+                    req,
+                    chosen,
+                    action,
+                    PreCheck::Skip,
+                    tracing::Span::none(),
+                )),
                 Effect::EndPick(s) => {
                     self.ends.push(s.end);
                     None

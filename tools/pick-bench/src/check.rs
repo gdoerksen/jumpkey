@@ -711,7 +711,10 @@ fn toggle_during_search(rig: &mut Rig) -> CaseResult {
     }
 }
 
-/// Three quick presses: open, close, open. One overlay, nothing queued.
+/// Three quick presses: open, close, open, with nothing queued. The
+/// second press closes the first pick, during its search (one overlay
+/// shown) or, when the search is quick, after its labels showed (two);
+/// either way the third leaves one open, and nothing follows Esc.
 fn rapid_x3(rig: &mut Rig) -> CaseResult {
     ready_page(rig)?;
     let chord = rig.element.clone();
@@ -743,7 +746,8 @@ fn rapid_x3(rig: &mut Rig) -> CaseResult {
         fail!("another pick opened after Esc (queued presses)");
     }
     match (shows, open) {
-        (1, true) => Ok(Ok(String::new())),
+        (1, true) => Ok(Ok("second press closed the search".into())),
+        (2, true) => Ok(Ok("second press closed the labels".into())),
         (n, o) => fail!("{n} show(s), open at the end: {o}"),
     }
 }

@@ -16,7 +16,7 @@ page. The harness reads only that page's title.
 | `focus-kept` | Shows labels and watches the foreground window for 300 ms | The target stays the foreground window the whole time |
 | `toggle` | Presses the hotkey again while labels show | Labels close within 500 ms and no other pick opens |
 | `toggle-during-search` | Presses the hotkey twice 10 ms apart | Nothing is open 2 s later |
-| `rapid-x3` | Three presses 40 ms apart | Exactly one overlay (open, close, open), and nothing opens after Esc |
+| `rapid-x3` | Three presses 40 ms apart | Open, close, open: one pick is open at the end (one overlay shown if the second press caught the first search, two if its labels were already up), and nothing opens after Esc |
 | `wheel-cancel` | Turns the wheel while labels show | Labels close |
 | `click-cancel` | Clicks an empty area of the page while labels show | Labels close and the page receives the click |
 | `foreground-cancel` | Switches to another window while labels show | Labels close |
@@ -35,14 +35,13 @@ build, so known failures are written down and any change, better or
 worse, shows up as `CHANGED`:
 
 - `expected-main.json`: today's build (measured 2026-11-22, 10 of 10
-  repetitions each way). The overlay takes focus, so `focus-kept`
-  fails. Hotkey presses during a pick queue up, so `toggle`,
-  `toggle-during-search` and `rapid-x3` fail. `menu-win32` fails worse
+  repetitions each way; updated 2026-12-12 for roadmap step 6 PR 2,
+  where a hotkey closes the pick instead of queueing, so `toggle`,
+  `toggle-during-search` and `rapid-x3` pass). The overlay takes focus,
+  so `focus-kept` fails. `menu-win32` fails worse
   than expected: with a Win32 popup menu open the overlay shows but
   can't take focus, so Esc goes to the menu and the labels stay up
-  (only the wheel closes them). In that state `jumpkey --close` doesn't
-  work either: the overlay's nested message loop swallows the quit
-  message.
+  (only the wheel closes them).
 
-Roadmap step 6 flips those as it lands: the toggle cases in PR 2, focus
-and menus in PR 4.
+Roadmap step 6 PR 4 (no-activate overlay) flips `focus-kept` and
+`menu-win32`.

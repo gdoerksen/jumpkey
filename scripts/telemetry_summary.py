@@ -41,7 +41,10 @@ INTERVALS = [
     ("hotkey", "shown"),
     ("key_complete", "action_done"),
 ]
-SPANS = ["enumerate", "sort", "labels", "overlay_state", "render", "show_focus", "show", "perform"]
+SPANS = [
+    "enumerate", "search_job", "enum_windows", "sort", "labels", "overlay_state", "render",
+    "show_focus", "show", "perform",
+]
 # Root attributes worth a distribution when present (newer schemas add some).
 NUMERIC_ATTRS = ["queue_ms", "search_queue_us", "reply_us", "hook_install_us", "count", "researches"]
 KNOWN_SCHEMAS = {1, 2, 3}
