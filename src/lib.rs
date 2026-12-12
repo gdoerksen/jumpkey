@@ -19,6 +19,7 @@
 
 pub mod action;
 pub mod alphabet_presets;
+pub mod app;
 pub mod backend;
 pub mod cache;
 pub mod config;

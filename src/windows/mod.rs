@@ -64,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::cache::{CacheManager, Generation, Lookup, WindowKey};
 use crate::config::ScopeMode;
-use crate::layout_order::{union_center, HintOrder};
+use crate::layout_order::HintOrder;
 use crate::{tel_current, tel_record, tel_record_current, tel_span};
 use crate::{Action, Backend, Bounds, Element, ElementId, Role};
 
@@ -411,7 +411,7 @@ impl WindowsBackend {
     /// - [`ScopeMode::ActiveWindow`] is exactly [`Backend::enumerate_foreground`].
     /// - [`ScopeMode::ActiveMonitor`] enumerates every visible top-level
     ///   window whose frame overlaps [`PickContext::active_monitor`]
-    ///   (the focused window's monitor; see [`resolve_active_monitor`]).
+    ///   (the focused window's monitor; see [`crate::app::resolve_active_monitor`]).
     /// - [`ScopeMode::AllWindows`] enumerates every visible top-level
     ///   window across all monitors.
     ///
@@ -954,9 +954,9 @@ pub struct PickContext {
     /// Cursor position in physical screen pixels, if it could be read.
     pub cursor: Option<(i32, i32)>,
     /// The monitor that [`ScopeMode::ActiveMonitor`] targets, resolved
-    /// by [`resolve_active_monitor`]. `None` when no monitor could be
-    /// determined; callers treat that as "no monitor constraint".
-    pub active_monitor: Option<RECT>,
+    /// by [`crate::app::resolve_active_monitor`]. `None` when no monitor
+    /// could be determined; callers treat that as "no monitor constraint".
+    pub active_monitor: Option<Bounds>,
 }
 
 impl PickContext {
@@ -975,40 +975,26 @@ impl PickContext {
             let has_foreground = !foreground.0.is_null();
             let fg_is_shell = has_foreground && window_picker::is_shell_window(foreground);
             let fg_monitor = if has_foreground && !fg_is_shell {
-                monitor_rect(MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL))
+                monitor_rect(MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL)).map(rect_bounds)
             } else {
                 None
             };
             let cursor_monitor = cursor.and_then(|(x, y)| {
                 monitor_rect(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST))
+                    .map(rect_bounds)
             });
 
             Self {
                 foreground,
                 cursor,
-                active_monitor: resolve_active_monitor(fg_monitor, fg_is_shell, cursor_monitor),
+                active_monitor: crate::app::resolve_active_monitor(
+                    fg_monitor,
+                    fg_is_shell,
+                    cursor_monitor,
+                ),
             }
         }
     }
-}
-
-/// Pick the monitor [`ScopeMode::ActiveMonitor`] should target.
-///
-/// The focused window's monitor wins, so picking a window on another
-/// screen (window picker, Alt+Tab, a click) moves the scope with it
-/// even though the mouse stayed put. When the desktop shell has focus
-/// (e.g. after Win+D) there is no meaningful focused window, so the
-/// monitor under the cursor is used instead, as it is when the
-/// foreground monitor can't be resolved at all.
-pub fn resolve_active_monitor(
-    fg_monitor: Option<RECT>,
-    fg_is_shell: bool,
-    cursor_monitor: Option<RECT>,
-) -> Option<RECT> {
-    if fg_is_shell {
-        return cursor_monitor;
-    }
-    fg_monitor.or(cursor_monitor)
 }
 
 /// Full rect (physical pixels) of `monitor`, or `None` for a null
@@ -1028,61 +1014,44 @@ unsafe fn monitor_rect(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Opti
         .then_some(mi.rcMonitor)
 }
 
-fn rect_center(r: &RECT) -> (i32, i32) {
-    ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
-}
-
-/// `point` if it lies inside `rect` (right/bottom exclusive), else the
-/// center of `rect`. Keeps cursor-ordered labels on the active monitor
-/// when the pointer has been left on another screen.
-fn anchor_in_or_center(point: (i32, i32), rect: &RECT) -> (i32, i32) {
-    let (x, y) = point;
-    if x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom {
-        point
-    } else {
-        rect_center(rect)
+/// `RECT` edges as [`Bounds`].
+fn rect_bounds(r: RECT) -> Bounds {
+    Bounds {
+        x: r.left,
+        y: r.top,
+        width: r.right - r.left,
+        height: r.bottom - r.top,
     }
 }
 
 /// Resolve the point the element picker's shortest labels should
-/// radiate out from. Returns `None` for [`HintOrder::Reading`] (keep
-/// enumeration order). Any Win32 failure falls back to the center of
-/// the elements' combined bounding box.
+/// radiate out from (see [`crate::app::hint_anchor`] for the rules).
+/// Returns `None` for [`HintOrder::Reading`] (keep enumeration order).
 pub fn hint_anchor(
     order: HintOrder,
     scope: ScopeMode,
     ctx: &PickContext,
     elements: &[Element],
 ) -> Option<(i32, i32)> {
-    let resolved = match order {
-        HintOrder::Reading => return None,
-        HintOrder::Cursor => match (scope, ctx.active_monitor) {
-            // The pointer may still be on another screen (e.g. after
-            // the window picker moved focus); radiate from the active
-            // monitor's center instead of its nearest edge.
-            (ScopeMode::ActiveMonitor, Some(m)) => Some(
-                ctx.cursor
-                    .map_or_else(|| rect_center(&m), |p| anchor_in_or_center(p, &m)),
-            ),
-            _ => ctx.cursor,
-        },
-        HintOrder::Center => match scope {
-            ScopeMode::ActiveWindow => {
-                if ctx.foreground.0.is_null() {
-                    None
-                } else {
-                    // SAFETY: `visible_frame` tolerates stale / invalid
-                    // HWNDs and reports `None` for them.
-                    unsafe { window_picker::visible_frame(ctx.foreground) }
-                        .filter(|b| b.is_visible())
-                        .map(|b| b.center())
-                }
-            }
-            ScopeMode::ActiveMonitor => ctx.active_monitor.as_ref().map(rect_center),
-            ScopeMode::AllWindows => None,
-        },
+    // The frame is only read where the rules use it, as before.
+    let target_frame = if order == HintOrder::Center
+        && scope == ScopeMode::ActiveWindow
+        && !ctx.foreground.0.is_null()
+    {
+        // SAFETY: `visible_frame` tolerates stale / invalid HWNDs and
+        // reports `None` for them.
+        unsafe { window_picker::visible_frame(ctx.foreground) }
+    } else {
+        None
     };
-    resolved.or_else(|| union_center(elements))
+    let core = crate::app::PickContext {
+        target: (!ctx.foreground.0.is_null())
+            .then(|| crate::app::WindowRef(hwnd_to_key(ctx.foreground))),
+        target_frame,
+        cursor: ctx.cursor,
+        active_monitor: ctx.active_monitor,
+    };
+    crate::app::hint_anchor(order, scope, &core, elements)
 }
 
 /// Fraction of the window's frame area that overlaps `monitor`, in
@@ -1091,17 +1060,17 @@ pub fn hint_anchor(
 /// touching the active monitor (off-screen Slack, half-snapped Edge)
 /// is no longer worth a UIA walk. The all-windows scope mode skips
 /// this check entirely — it wants *every* visible HWND.
-fn rect_overlap_fraction(monitor: &RECT, bounds: &Bounds) -> f32 {
+fn rect_overlap_fraction(monitor: &Bounds, bounds: &Bounds) -> f32 {
     let area = (bounds.width as i64) * (bounds.height as i64);
     if area <= 0 {
         return 0.0;
     }
     let r_right = bounds.x + bounds.width;
     let r_bottom = bounds.y + bounds.height;
-    let ix1 = bounds.x.max(monitor.left);
-    let iy1 = bounds.y.max(monitor.top);
-    let ix2 = r_right.min(monitor.right);
-    let iy2 = r_bottom.min(monitor.bottom);
+    let ix1 = bounds.x.max(monitor.x);
+    let iy1 = bounds.y.max(monitor.y);
+    let ix2 = r_right.min(monitor.x + monitor.width);
+    let iy2 = r_bottom.min(monitor.y + monitor.height);
     let iw = (ix2 - ix1).max(0) as i64;
     let ih = (iy2 - iy1).max(0) as i64;
     let intersection = iw * ih;
@@ -2653,79 +2622,5 @@ mod tests {
         ];
         let kept = retain_unoccluded(items, &occ, |b| b, &w);
         assert_eq!(kept, vec![bnd(1180, 400, 50, 20), bnd(10, 10, 50, 20)]);
-    }
-
-    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-        RECT {
-            left,
-            top,
-            right,
-            bottom,
-        }
-    }
-
-    const PRIMARY: RECT = RECT {
-        left: 0,
-        top: 0,
-        right: 1920,
-        bottom: 1080,
-    };
-    const SECONDARY: RECT = RECT {
-        left: 1920,
-        top: 0,
-        right: 4480,
-        bottom: 1440,
-    };
-
-    #[test]
-    fn active_monitor_prefers_foreground_monitor() {
-        assert_eq!(
-            resolve_active_monitor(Some(SECONDARY), false, Some(PRIMARY)),
-            Some(SECONDARY)
-        );
-    }
-
-    #[test]
-    fn active_monitor_uses_cursor_when_shell_focused() {
-        assert_eq!(
-            resolve_active_monitor(Some(PRIMARY), true, Some(SECONDARY)),
-            Some(SECONDARY)
-        );
-        assert_eq!(
-            resolve_active_monitor(None, true, Some(SECONDARY)),
-            Some(SECONDARY)
-        );
-    }
-
-    #[test]
-    fn active_monitor_uses_cursor_without_foreground() {
-        assert_eq!(
-            resolve_active_monitor(None, false, Some(PRIMARY)),
-            Some(PRIMARY)
-        );
-    }
-
-    #[test]
-    fn active_monitor_none_when_nothing_resolves() {
-        assert_eq!(resolve_active_monitor(None, false, None), None);
-        assert_eq!(resolve_active_monitor(Some(PRIMARY), true, None), None);
-    }
-
-    #[test]
-    fn anchor_keeps_point_inside_rect() {
-        assert_eq!(anchor_in_or_center((2000, 100), &SECONDARY), (2000, 100));
-        // Left/top edges are inclusive.
-        assert_eq!(anchor_in_or_center((1920, 0), &SECONDARY), (1920, 0));
-    }
-
-    #[test]
-    fn anchor_falls_back_to_center_outside_rect() {
-        assert_eq!(anchor_in_or_center((500, 500), &SECONDARY), (3200, 720));
-        // Right/bottom edges are exclusive (they belong to the next monitor).
-        assert_eq!(anchor_in_or_center((1920, 500), &PRIMARY), (960, 540));
-        assert_eq!(
-            anchor_in_or_center((-10, -10), &rect(-1920, 0, 0, 1080)),
-            (-960, 540)
-        );
     }
 }

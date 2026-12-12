@@ -91,49 +91,7 @@ const WM_SCROLL_DISMISS: u32 = 0x8000;
 /// the `windows` crate, so we define it from the SDK value.
 const WM_MOUSEHWHEEL_RAW: u32 = 0x020E;
 
-/// One pickable thing on screen. The renderer treats `bounds` as a
-/// screen-space anchor and places the label badge at the top-left of that
-/// rect (subject to collision-resolution shifting).
-#[derive(Debug, Clone)]
-pub struct Hint {
-    /// Anchor rectangle in screen coordinates (the badge appears at its
-    /// top-left). For elements this is the element's bounding rect; for
-    /// windows it's the window's frame rect.
-    pub bounds: Bounds,
-    /// Lowercase home-row label produced by [`crate::HintEngine`]. This is
-    /// what the user types to select.
-    pub label: String,
-    /// Optional non-matchable text drawn in a secondary pill beside the
-    /// badge. Used by the window picker to show window titles so the user
-    /// can disambiguate two windows whose badges would otherwise be at
-    /// the same pixel.
-    pub extra: Option<String>,
-}
-
-/// Modifier key held at the moment the user pressed the final
-/// hint-completing letter. Routed to the caller so it can pick the
-/// right [`crate::Action`] variant (Invoke / RightClick / DoubleClick)
-/// without the overlay itself needing to know what each modifier maps
-/// to.
-///
-/// Only one modifier is reported per pick — Ctrl wins over Shift if
-/// both happen to be held when the matching key fires, which keeps the
-/// caller's match arm trivial and matches the typical "I held Ctrl
-/// because I wanted a double-click" intent. Modifier state is sampled
-/// *only* on the keystroke that completes the label; intermediate
-/// prefix characters don't have to be modified, so the user can press
-/// Ctrl just before the last letter and still get a double-click.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PickModifier {
-    /// No modifier was held when the hint completed — perform the
-    /// element's primary action via UIA invoke / mouse fallback.
-    None,
-    /// Control was held — caller should synthesize a double-click.
-    Ctrl,
-    /// Shift was held — caller should synthesize a right-click (context
-    /// menu).
-    Shift,
-}
+pub use crate::app::hints::{Hint, PickModifier};
 
 /// What [`pick_hint`] returns on a successful pick: which hint was
 /// chosen, plus the modifier (if any) the user held to influence what
