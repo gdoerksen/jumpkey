@@ -9,9 +9,11 @@
 //! nothing here is stable (architecture review #18).
 //!
 //! - The **core** (every module except [`windows`]) is platform-free: core
-//!   types and traits ([`Action`], [`Backend`], [`Element`], [`HintEngine`]),
-//!   config, keyboard model and key events ([`input`]), layout. It must build and pass its tests on
-//!   Linux (`cargo script check-linux`, CI).
+//!   types and traits ([`Action`], [`Element`], [`HintEngine`]), config,
+//!   keyboard model and key events ([`input`]), layout, and the pick flow
+//!   ([`app`]: snapshots, the [`ElementSource`](app::ElementSource)
+//!   contract a backend implements, label matching). It must build and
+//!   pass its tests on Linux (`cargo script check-linux`, CI).
 //! - The **Windows backend** lives in [`windows`], behind `cfg(windows)`.
 //!   Another platform would get its own `cfg`-gated module next to it.
 

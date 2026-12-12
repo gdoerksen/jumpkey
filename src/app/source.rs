@@ -109,18 +109,27 @@ impl ActionPath {
 }
 
 /// What [`ElementSource::perform`] did.
-#[derive(Debug)]
+///
+/// Plain data (`Clone`, `PartialEq`) so it can travel in the pick
+/// machine's events and be compared in tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The action ran.
     Done(ActionPath),
     /// [`PreCheck::Verify`] found the element gone or moved; nothing was
     /// done.
     Stale(StaleReason),
-    /// The action failed.
-    Failed(anyhow::Error),
+    /// The action failed. Holds the error with its causes, one line
+    /// (see [`Outcome::failed`]).
+    Failed(String),
 }
 
 impl Outcome {
+    /// A failure, keeping the error's whole cause chain as text.
+    pub fn failed(error: &anyhow::Error) -> Self {
+        Self::Failed(format!("{error:#}"))
+    }
+
     /// True when the action ran.
     pub fn is_done(&self) -> bool {
         matches!(self, Self::Done(_))
@@ -230,6 +239,16 @@ mod tests {
             .perform(&chosen, &Action::Invoke, PreCheck::Skip)
             .is_done());
         assert_eq!(fake.performed.borrow()[0].0, "a-ok");
+    }
+
+    #[test]
+    fn a_failure_keeps_the_cause_chain() {
+        let e = anyhow::anyhow!("no pattern").context("invoking element failed");
+        assert_eq!(
+            Outcome::failed(&e),
+            Outcome::Failed("invoking element failed: no pattern".into())
+        );
+        assert!(!Outcome::failed(&e).is_done());
     }
 
     #[test]

@@ -26,7 +26,7 @@ pub mod source;
 pub use anchor::{hint_anchor, resolve_active_monitor};
 pub use hints::{Hint, PickModifier};
 pub use pick::{PickKey, PickSession, PickStep};
-pub use snapshot::{Chosen, Snapshot, SnapshotId};
+pub use snapshot::{number_slots, Chosen, SlotTable, Snapshot, SnapshotId};
 pub use source::{
     ActionPath, ElementSource, Outcome, PickContext, PreCheck, SearchRequest, StaleReason,
     WindowRef,

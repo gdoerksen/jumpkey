@@ -16,6 +16,7 @@
 //! [`ElementSource::perform`]: super::source::ElementSource::perform
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::layout_order;
 use crate::model::{Element, ElementId};
@@ -33,6 +34,48 @@ impl SnapshotId {
     }
 }
 
+/// A backend's per-snapshot handle table: something an element's slot
+/// indexes. [`Snapshot::new`] uses its size to reject ids that aren't
+/// slots in it.
+pub trait SlotTable {
+    /// Number of slots.
+    fn slots(&self) -> usize;
+}
+
+impl<T> SlotTable for [T] {
+    fn slots(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T> SlotTable for Vec<T> {
+    fn slots(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T: SlotTable + ?Sized> SlotTable for Arc<T> {
+    fn slots(&self) -> usize {
+        (**self).slots()
+    }
+}
+
+/// Number a fresh search's results: each element's id becomes its slot,
+/// and the handles come back in slot order, ready to wrap in the
+/// backend's handle table. The usual way to build a snapshot, so a
+/// backend never carries ids over from another table (for example when
+/// it merges several windows' results).
+pub fn number_slots<T>(pairs: impl IntoIterator<Item = (Element, T)>) -> (Vec<Element>, Vec<T>) {
+    pairs
+        .into_iter()
+        .enumerate()
+        .map(|(slot, (mut element, handle))| {
+            element.id = id_for_slot(slot);
+            (element, handle)
+        })
+        .unzip()
+}
+
 /// The elements one search found, in label order, with the handles
 /// they refer to.
 ///
@@ -48,11 +91,25 @@ pub struct Snapshot<H> {
     from_cache: bool,
 }
 
-impl<H> Snapshot<H> {
+impl<H: SlotTable> Snapshot<H> {
     /// A snapshot of `elements`, whose ids are slots in `handle`.
     /// `from_cache` records whether the search was served from the
     /// cache (telemetry).
-    pub fn new(elements: Vec<Element>, handle: H, from_cache: bool) -> Self {
+    ///
+    /// An element whose id isn't a slot in `handle` is a backend bug; it
+    /// is dropped and logged, since a missing label is better than one
+    /// that acts on the wrong control or panics.
+    pub fn new(mut elements: Vec<Element>, handle: H, from_cache: bool) -> Self {
+        let slots = handle.slots();
+        let before = elements.len();
+        elements.retain(|e| slot_of(e.id) < slots);
+        if elements.len() != before {
+            tracing::error!(
+                dropped = before - elements.len(),
+                slots,
+                "snapshot elements with ids outside the handle table"
+            );
+        }
         Self {
             id: SnapshotId::next(),
             elements,
@@ -60,7 +117,9 @@ impl<H> Snapshot<H> {
             from_cache,
         }
     }
+}
 
+impl<H> Snapshot<H> {
     /// This snapshot's id (logs and telemetry only).
     pub fn id(&self) -> SnapshotId {
         self.id
@@ -209,6 +268,27 @@ mod tests {
             };
             assert_eq!(chosen.handle()[chosen.slot()], expected);
         }
+    }
+
+    #[test]
+    fn ids_outside_the_handle_table_are_dropped() {
+        // Three handles; slot 7 points at nothing.
+        let s = snapshot(vec![el(0, 0, 0), el(7, 50, 50), el(2, 95, 95)]);
+        let slots: Vec<_> = s.elements().iter().map(|e| slot_of(e.id)).collect();
+        assert_eq!(slots, vec![0, 2]);
+    }
+
+    #[test]
+    fn number_slots_renumbers_in_order() {
+        // Ids from two other tables (a merge of two windows' results).
+        let pairs = vec![(el(5, 0, 0), "a"), (el(0, 10, 0), "b"), (el(5, 20, 0), "c")];
+        let (elements, handles) = number_slots(pairs);
+        let slots: Vec<_> = elements.iter().map(|e| slot_of(e.id)).collect();
+        assert_eq!(slots, vec![0, 1, 2]);
+        assert_eq!(handles, vec!["a", "b", "c"]);
+        let s = Snapshot::new(elements, Arc::new(handles), false);
+        let chosen = s.choose(1).unwrap();
+        assert_eq!(chosen.handle()[chosen.slot()], "b");
     }
 
     #[test]
