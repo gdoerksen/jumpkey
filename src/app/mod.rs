@@ -14,17 +14,21 @@
 //! - [`hints`]: what the overlay draws, and the modifier the user held.
 //! - [`pick`]: the label matcher the overlay runs on each key.
 //!
-//! Later step 6 PRs add the state machine, the driver that runs it, and
-//! the cache that stores snapshots.
+//! The cache that stores search results ([`crate::cache`]) keeps the
+//! handles with the elements, so a cache hit builds an equally safe
+//! snapshot. Later step 6 PRs add the state machine and the driver
+//! that runs it.
 
 pub mod anchor;
 pub mod hints;
 pub mod pick;
+#[cfg(test)]
+mod regression;
 pub mod snapshot;
 pub mod source;
 
 pub use anchor::{hint_anchor, resolve_active_monitor};
-pub use hints::{Hint, PickModifier};
+pub use hints::{element_hints, Hint, PickModifier};
 pub use pick::{PickKey, PickSession, PickStep};
 pub use snapshot::{number_slots, Chosen, SlotTable, Snapshot, SnapshotId};
 pub use source::{

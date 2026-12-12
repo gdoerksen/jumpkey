@@ -26,6 +26,8 @@ use std::process::ExitCode;
 // Everything below runs only in the Windows app; other targets build a
 // stub `main` (see `run_windows`), so these imports are Windows-only too.
 #[cfg(windows)]
+use jumpkey::app::{element_hints, ElementSource, Outcome, PreCheck, SearchRequest};
+#[cfg(windows)]
 use jumpkey::config::ScopeMode;
 #[cfg(windows)]
 use jumpkey::scroll::{Chords, ExitReason, PickKind};
@@ -34,14 +36,14 @@ use jumpkey::telemetry::Pick;
 #[cfg(windows)]
 use jumpkey::{tel_event, tel_record, tel_span};
 #[cfg(windows)]
-use jumpkey::{Action, Backend, Config, Element, HintEngine, HintOrder};
+use jumpkey::{Config, HintEngine, HintOrder};
 
 #[cfg(windows)]
 use jumpkey::windows::{
     config_watcher::{self, WM_USER_RELOAD_CONFIG},
     hotkey::{HotkeyAction, HotkeyConflict, Hotkeys},
     ipc, notification,
-    overlay::{pick_hint, Hint, HintStyle, PickModifier},
+    overlay::{pick_hint, Hint, HintStyle},
     scroll::{
         indicator::Indicator,
         session::{FollowUp, ScrollSession, StartError},
@@ -856,46 +858,45 @@ fn handle_pick_element(
     runtime: &Runtime,
     pick: &Pick,
 ) -> anyhow::Result<()> {
-    // Snapshot focus / cursor / active monitor once so enumeration and
+    // Capture focus / cursor / active monitor once so the search and
     // label ordering agree even if focus moves during the UIA walk.
     let ctx = {
         let _s = tel_span!("capture_ctx").entered();
-        jumpkey::windows::PickContext::capture()
+        jumpkey::windows::capture_context()
+    };
+    let req = SearchRequest {
+        scope: runtime.scope_mode,
+        ctx,
     };
     tel_event!("enum_start");
-    let mut elements: Vec<Element> = backend.enumerate_by_scope(runtime.scope_mode, &ctx)?;
+    let mut snapshot = backend.search(&req)?;
     tel_event!("elements_ready");
-    pick.count(elements.len());
-    if elements.is_empty() {
+    pick.count(snapshot.len());
+    if snapshot.is_empty() {
         pick.outcome("empty");
         tracing::info!("no interactable elements in foreground window");
         return Ok(());
     }
 
     // Reorder so the shortest labels land nearest the configured anchor
-    // (window center / cursor). Sorting `elements` itself keeps
-    // `elements[result.index]` below pointing at the right element.
+    // (window center / cursor). Each element keeps its slot, so the
+    // label at index `i` still reaches element `i` after the sort.
     {
-        let _s = tel_span!("sort", n = elements.len()).entered();
-        if let Some(anchor) =
-            jumpkey::windows::hint_anchor(runtime.hint_order, runtime.scope_mode, &ctx, &elements)
-        {
-            jumpkey::layout_order::sort_by_proximity(&mut elements, anchor);
+        let _s = tel_span!("sort", n = snapshot.len()).entered();
+        if let Some(anchor) = jumpkey::app::hint_anchor(
+            runtime.hint_order,
+            runtime.scope_mode,
+            &ctx,
+            snapshot.elements(),
+        ) {
+            snapshot.sort_by_proximity(anchor);
         }
     }
 
     let hints: Vec<Hint> = {
-        let _s = tel_span!("labels", n = elements.len()).entered();
-        let labels = runtime.hint_engine.generate(elements.len());
-        elements
-            .iter()
-            .zip(labels.iter())
-            .map(|(el, label)| Hint {
-                bounds: el.bounds,
-                label: label.clone(),
-                extra: None,
-            })
-            .collect()
+        let _s = tel_span!("labels", n = snapshot.len()).entered();
+        let labels = runtime.hint_engine.generate(snapshot.len());
+        element_hints(snapshot.elements(), &labels)
     };
     tel_event!("labels_ready");
     tracing::info!(count = hints.len(), "showing element overlay");
@@ -903,30 +904,24 @@ fn handle_pick_element(
     match pick_hint(hints, runtime.element_style)? {
         Some(result) => {
             pick.outcome("picked");
-            let chosen = &elements[result.index];
+            // Giving up the snapshot is the only way to get an element
+            // `perform` accepts: the one whose label was just typed.
+            let chosen = snapshot
+                .choose(result.index)
+                .ok_or_else(|| anyhow::anyhow!("picked label has no element"))?;
             // Modifier held at commit time picks the action variant.
             // Ctrl + letter → double-click, Shift + letter → right-click
             // (context menu), no modifier → the standard UIA invoke path.
-            // See `PickModifier` for the precedence rule when both are
-            // held.
-            let action = match result.modifier {
-                PickModifier::Ctrl => Action::DoubleClick,
-                PickModifier::Shift => Action::RightClick,
-                PickModifier::None => Action::Invoke,
-            };
-            pick.modifier(match result.modifier {
-                PickModifier::Ctrl => "ctrl",
-                PickModifier::Shift => "shift",
-                PickModifier::None => "none",
-            });
+            let action = result.modifier.element_action();
+            pick.modifier(result.modifier.as_str());
             tracing::info!(
-                id = ?chosen.id,
-                role = ?chosen.role,
+                id = ?chosen.element().id,
+                role = ?chosen.element().role,
                 modifier = ?result.modifier,
                 ?action,
                 "element selected — performing"
             );
-            let performed = {
+            let outcome = {
                 let span = tel_span!(
                     "perform",
                     action = ?action,
@@ -934,13 +929,13 @@ fn handle_pick_element(
                     ok = tracing::field::Empty
                 )
                 .entered();
-                let performed = backend.perform(chosen.id, action);
-                tel_record!(span, "ok", performed.is_ok());
-                performed
+                let outcome = backend.perform(&chosen, &action, PreCheck::Skip);
+                tel_record!(span, "ok", outcome.is_done());
+                outcome
             };
             tel_event!("action_done");
-            if let Err(e) = performed {
-                tracing::warn!(error = ?e, "perform failed");
+            if let Outcome::Failed(error) = &outcome {
+                tracing::warn!(%error, "perform failed");
             }
         }
         None => {
