@@ -850,13 +850,17 @@ impl WindowsBackend {
     /// entries.
     pub fn warm_window(&mut self, hwnd: HWND) -> anyhow::Result<Option<usize>> {
         let key = hwnd_to_key(hwnd);
-        if with_cache(&self.cache, |c| c.has_fresh(key)) {
+        let (fresh, started) = with_cache(&self.cache, |c| (c.has_fresh(key), c.now()));
+        if fresh {
             return Ok(None);
         }
         let walk = self.walk(hwnd, is_browser_window(hwnd))?;
         let count = walk.len();
-        // Empty results are never cached (#53).
-        with_cache(&self.cache, |c| c.insert(key, walk, Origin::Prewarm));
+        // Empty results are never cached (#53). If a press walked this
+        // window while we did, and started later, its entry is kept.
+        with_cache(&self.cache, |c| {
+            c.insert(key, walk, Origin::Prewarm, started)
+        });
         Ok(Some(count))
     }
 }

@@ -215,7 +215,8 @@ fn a_prewarm_entry_is_never_served_to_a_pick() {
         elements: d.walk(WindowRef(A)).elements,
         names: Arc::new(vec!["warm-0", "warm-1", "warm-2"]),
     };
-    d.cache.lock().insert(A, prewarmed, Origin::Prewarm);
+    let now = d.cache.lock().now();
+    d.cache.lock().insert(A, prewarmed, Origin::Prewarm, now);
     let walks_before = d.walks();
     assert_eq!(pick(&mut d, A, 0), ("a-ok", false));
     assert_eq!(d.walks(), walks_before + 1);

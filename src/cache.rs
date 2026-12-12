@@ -22,6 +22,14 @@
 //! its [`Origin`]: the hotkey path only uses its own entries, as it
 //! always has (serving the pre-warm worker's entries is roadmap step 8).
 //!
+//! **The newest walk wins.** The hotkey path and the pre-warm worker
+//! can walk the same window at the same time, and the slower one
+//! finishes last. Each insert says when its walk *started*, and an entry
+//! is only replaced by a walk that started no earlier than the one it
+//! holds. Otherwise a pre-warm walk that began before a press's walk
+//! could overwrite the press's fresher entry, and the next press, which
+//! refuses pre-warm entries, would walk again.
+//!
 //! The cache is intentionally simple — just a `HashMap` plus a `Clock`
 //! abstraction so unit tests don't need to call `Instant::now`. We
 //! never spawn a sweeper thread; expired entries are evicted when their
@@ -111,6 +119,9 @@ pub struct CacheEntry<V> {
     /// When this entry was inserted, used to compute age against the
     /// configured TTL.
     pub captured_at: Instant,
+    /// When the walk that made it started; decides which of two walks
+    /// of the same window is kept (see the module docs).
+    pub walk_started: Instant,
     /// Who made the entry.
     pub origin: Origin,
 }
@@ -180,6 +191,12 @@ impl<V: Cacheable, C: Clock> CacheManager<V, C> {
         }
     }
 
+    /// The cache's clock. Read it before a walk and pass the result to
+    /// [`Self::insert`] as the walk's start.
+    pub fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
     fn is_fresh(&self, entry: &CacheEntry<V>, now: Instant) -> bool {
         now.duration_since(entry.captured_at) <= self.ttl
     }
@@ -233,26 +250,52 @@ impl<V: Cacheable, C: Clock> CacheManager<V, C> {
         }
     }
 
-    /// Store a fresh search result made by `origin`, replacing any entry
-    /// for the same key. Does nothing when caching is disabled or the
-    /// value is empty (see [`Cacheable::is_empty`]), so callers can
-    /// always insert after a search. Expired entries are swept first,
-    /// so the map never keeps handles alive past their TTL for long.
-    pub fn insert(&mut self, key: WindowKey, value: V, origin: Origin) {
+    /// Store a search result made by `origin` from a walk that started
+    /// at `walk_started` (read from [`Self::now`]), replacing the entry
+    /// for the same key unless that entry came from a walk that started
+    /// later (the newest walk wins). Returns whether it was stored.
+    ///
+    /// Does nothing when caching is disabled or the value is empty (see
+    /// [`Cacheable::is_empty`]), so callers can always insert after a
+    /// search. Expired entries are swept first, so the map never keeps
+    /// handles alive past their TTL for long. A value that isn't stored
+    /// is dropped outside the lock like an evicted one.
+    pub fn insert(
+        &mut self,
+        key: WindowKey,
+        value: V,
+        origin: Origin,
+        walk_started: Instant,
+    ) -> bool {
         if !self.enabled || value.is_empty() {
-            return;
+            self.evicted.push(value);
+            return false;
         }
         self.sweep();
+        if let Some(held) = self.entries.get(&key) {
+            if held.walk_started > walk_started {
+                tracing::debug!(
+                    key,
+                    ?origin,
+                    held = ?held.origin,
+                    "cache keeps the entry from a newer walk"
+                );
+                self.evicted.push(value);
+                return false;
+            }
+        }
         let captured_at = self.clock.now();
         let replaced = self.entries.insert(
             key,
             CacheEntry {
                 value,
                 captured_at,
+                walk_started,
                 origin,
             },
         );
         self.evicted.extend(replaced.map(|e| e.value));
+        true
     }
 
     /// Drop the entry for `key`. Used when the backend has positive
@@ -360,13 +403,14 @@ where
     V: Cacheable,
     C: Clock,
 {
-    let used = match with_cache(cache, |c| c.lookup(key, origin)) {
+    let (lookup, started) = with_cache(cache, |c| (c.lookup(key, origin), c.now()));
+    let used = match lookup {
         Lookup::Hit(value) => return Ok((value, CacheUse::Hit)),
         Lookup::OtherOrigin => CacheUse::Rejected,
         Lookup::Miss => CacheUse::Miss,
     };
     let value = walk()?;
-    with_cache(cache, |c| c.insert(key, value.clone(), origin));
+    with_cache(cache, |c| c.insert(key, value.clone(), origin, started));
     Ok((value, used))
 }
 
@@ -434,7 +478,7 @@ mod tests {
 
     impl HotkeyOnly for CacheManager<Value, MockClock> {
         fn put(&mut self, key: WindowKey, value: Value) {
-            self.insert(key, value, Origin::Hotkey);
+            self.insert(key, value, Origin::Hotkey, self.now());
         }
         fn get(&mut self, key: WindowKey) -> Option<Value> {
             match self.lookup(key, Origin::Hotkey) {
@@ -535,6 +579,7 @@ mod tests {
             CacheEntry {
                 value: v(&[2]),
                 captured_at: c.clock.now(),
+                walk_started: c.clock.now(),
                 origin: Origin::Hotkey,
             },
         );
@@ -579,7 +624,7 @@ mod tests {
     #[test]
     fn prewarm_entries_are_not_served_to_the_hotkey_path() {
         let mut c = cache(500);
-        c.insert(1, v(&[1]), Origin::Prewarm);
+        c.insert(1, v(&[1]), Origin::Prewarm, c.now());
         assert!(matches!(c.lookup(1, Origin::Hotkey), Lookup::OtherOrigin));
         // Left in place for its owner.
         assert!(matches!(c.lookup(1, Origin::Prewarm), Lookup::Hit(_)));
@@ -588,7 +633,7 @@ mod tests {
     #[test]
     fn expiry_wins_over_origin_mismatch() {
         let mut c = cache(100);
-        c.insert(1, v(&[1]), Origin::Prewarm);
+        c.insert(1, v(&[1]), Origin::Prewarm, c.now());
         c.clock.advance(Duration::from_millis(101));
         assert!(matches!(c.lookup(1, Origin::Hotkey), Lookup::Miss));
         assert_eq!(c.len(), 0, "expired entry should be evicted");
@@ -598,7 +643,7 @@ mod tests {
     fn has_fresh_ignores_origin_and_respects_ttl() {
         let mut c = cache(100);
         assert!(!c.has_fresh(1));
-        c.insert(1, v(&[1]), Origin::Prewarm);
+        c.insert(1, v(&[1]), Origin::Prewarm, c.now());
         assert!(c.has_fresh(1), "any origin counts as cached");
         c.clock.advance(Duration::from_millis(101));
         assert!(!c.has_fresh(1));
@@ -631,7 +676,8 @@ mod tests {
     #[test]
     fn get_or_walk_rewalks_over_a_prewarm_entry() {
         let (c, _) = shared(500);
-        c.lock().insert(1, v(&[1]), Origin::Prewarm);
+        let now = c.lock().now();
+        c.lock().insert(1, v(&[1]), Origin::Prewarm, now);
         let (value, used) = get_or_walk(&c, 1, Origin::Hotkey, || Ok::<_, ()>(v(&[2]))).unwrap();
         assert_eq!(used, CacheUse::Rejected);
         assert_eq!(&*value, &[2]);
@@ -663,6 +709,79 @@ mod tests {
         let (_, used) = get_or_walk(&c, 1, Origin::Hotkey, || Ok::<_, ()>(v(&[]))).unwrap();
         assert_eq!(used, CacheUse::Miss);
         assert!(c.lock().is_empty());
+    }
+
+    #[test]
+    fn a_walk_that_started_earlier_never_replaces_a_newer_one() {
+        let mut c = cache(500);
+        let early = c.now();
+        c.clock.advance(Duration::from_millis(20));
+        let late = c.now();
+        c.clock.advance(Duration::from_millis(250));
+        assert!(c.insert(1, v(&[2]), Origin::Hotkey, late));
+        assert!(!c.insert(1, v(&[1]), Origin::Prewarm, early));
+        assert_eq!(c.get(1).as_deref(), Some(&[2][..]));
+        let kept_out: Vec<u32> = c.take_evicted().iter().map(|v| v[0]).collect();
+        assert_eq!(
+            kept_out,
+            vec![1],
+            "the losing value is dropped outside the lock"
+        );
+    }
+
+    #[test]
+    fn a_walk_that_started_later_replaces_the_entry() {
+        let mut c = cache(500);
+        let early = c.now();
+        assert!(c.insert(1, v(&[1]), Origin::Hotkey, early));
+        c.clock.advance(Duration::from_millis(20));
+        let late = c.now();
+        assert!(c.insert(1, v(&[2]), Origin::Prewarm, late));
+        assert!(matches!(c.lookup(1, Origin::Hotkey), Lookup::OtherOrigin));
+        // Walks that started at the same moment: the last insert wins.
+        assert!(c.insert(1, v(&[3]), Origin::Hotkey, late));
+        assert_eq!(c.get(1).as_deref(), Some(&[3][..]));
+    }
+
+    #[test]
+    fn an_expired_newer_entry_does_not_block_an_older_walk() {
+        // The sweep runs first, so an expired entry never wins.
+        let mut c = cache(100);
+        let early = c.now();
+        c.clock.advance(Duration::from_millis(10));
+        let late = c.now();
+        assert!(c.insert(1, v(&[2]), Origin::Hotkey, late));
+        c.clock.advance(Duration::from_millis(150));
+        assert!(c.insert(1, v(&[1]), Origin::Prewarm, early));
+    }
+
+    /// The Edge `repeat-press` race from the step 6 PR 1b benchmark: the
+    /// pre-warm worker starts walking just before a press does, the
+    /// press finishes first, and the pre-warm walk finishes after it.
+    #[test]
+    fn a_prewarm_walk_racing_a_press_leaves_the_press_entry() {
+        let (c, clock) = shared(500);
+        let prewarm_started = c.lock().now();
+        clock.advance(Duration::from_millis(15));
+        let (_, used) = get_or_walk(&c, 1, Origin::Hotkey, || {
+            clock.advance(Duration::from_millis(250));
+            Ok::<_, ()>(v(&[2]))
+        })
+        .unwrap();
+        assert_eq!(used, CacheUse::Miss);
+        clock.advance(Duration::from_millis(5));
+        let stored = with_cache(&c, |c| {
+            c.insert(1, v(&[1]), Origin::Prewarm, prewarm_started)
+        });
+        assert!(!stored);
+        clock.advance(Duration::from_millis(300));
+        let (value, used) = get_or_walk(&c, 1, Origin::Hotkey, || Ok::<_, ()>(v(&[9]))).unwrap();
+        assert_eq!(
+            used,
+            CacheUse::Hit,
+            "the next press uses the press's own walk"
+        );
+        assert_eq!(&*value, &[2]);
     }
 
     #[test]
@@ -722,9 +841,9 @@ mod tests {
             dropped_unlocked: Arc::clone(&dropped_unlocked),
             live: Arc::new(()),
         };
-        with_cache(&cache, |c| c.insert(1, value(), Origin::Hotkey));
+        with_cache(&cache, |c| c.insert(1, value(), Origin::Hotkey, c.now()));
         with_cache(&cache, |c| c.invalidate(1));
-        with_cache(&cache, |c| c.insert(2, value(), Origin::Hotkey));
+        with_cache(&cache, |c| c.insert(2, value(), Origin::Hotkey, c.now()));
         clock.advance(Duration::from_millis(101));
         get_or_walk(&cache, 3, Origin::Hotkey, || Ok::<_, ()>(value())).unwrap();
         let count = dropped_unlocked.load(std::sync::atomic::Ordering::SeqCst);
