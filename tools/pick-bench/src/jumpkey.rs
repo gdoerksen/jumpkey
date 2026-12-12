@@ -56,10 +56,45 @@ impl Sandbox {
 /// How jumpkey's startup went (see [`Jumpkey::wait_startup`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Startup {
-    /// Spawn → ready to take a hotkey (splash closed and quiet).
+    /// Spawn → ready to take a hotkey.
     pub ready_ms: f64,
-    /// Whether a window (the splash) was seen during startup.
+    /// Whether a window (an older build's splash) was seen during startup.
     pub saw_window: bool,
+    /// Whether jumpkey signalled its ready event (builds without the
+    /// splash). When set, `ready_ms` is exact rather than inferred.
+    pub ready_event: bool,
+}
+
+/// Name jumpkey signals once startup is done; must match
+/// `READY_EVENT_PREFIX` in jumpkey's `src/windows/ipc.rs`.
+fn ready_event_name(pid: u32) -> String {
+    format!(r"Local\jumpkey-ready-{pid}")
+}
+
+/// Whether jumpkey `pid` has signalled its ready event. `false` while the
+/// event doesn't exist yet, and always for builds that predate it.
+fn ready_event_signalled(pid: u32) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenEventW, WaitForSingleObject, SYNCHRONIZATION_SYNCHRONIZE,
+    };
+
+    let name: Vec<u16> = ready_event_name(pid)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `name` is NUL-terminated and outlives the call; the handle
+    // is closed before returning.
+    unsafe {
+        let Ok(handle) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr()))
+        else {
+            return false;
+        };
+        let signalled = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        let _ = CloseHandle(handle);
+        signalled
+    }
 }
 
 pub struct Jumpkey {
@@ -113,12 +148,15 @@ impl Jumpkey {
     /// Wait until jumpkey has finished starting. Returns what happened,
     /// for the `process_start` record.
     ///
-    /// Today a splash screen is up for ~2.5 s, and a hotkey pressed
-    /// while it shows is only handled once the splash closes. So: once a
-    /// jumpkey window has been seen, wait until none has been visible
-    /// for `QUIET`. If no window appears at all, assume a build without a
-    /// splash and go ahead after `NO_WINDOW`. No particular window is
-    /// assumed, so this survives UI changes.
+    /// Current builds signal a named ready event once hotkeys are
+    /// registered (no splash any more): ready = event signalled and no
+    /// jumpkey window (a config-error message box) open.
+    ///
+    /// Older builds show a splash for ~2.5 s, and a hotkey pressed while
+    /// it shows is only handled once it closes. For those: once a jumpkey
+    /// window has been seen, wait until none has been visible for
+    /// `QUIET`. If neither the event nor a window appears, go ahead
+    /// after `NO_WINDOW`.
     ///
     /// `NO_WINDOW` is long on purpose: the splash usually shows within
     /// milliseconds, but sometimes jumpkey takes 3–5 s before it does
@@ -132,6 +170,7 @@ impl Jumpkey {
         let pid = self.pid();
         let start = self.spawned_qpc;
         let mut seen_window = false;
+        let mut ready_event = false;
         let mut quiet_since: Option<i64> = None;
         let ok = pump_until_every(timeout, Duration::from_millis(20), || {
             let now = qpc();
@@ -139,6 +178,10 @@ impl Jumpkey {
                 seen_window = true;
                 quiet_since = None;
                 return false;
+            }
+            if ready_event_signalled(pid) {
+                ready_event = true;
+                return true;
             }
             let since_spawn = qpc_delta_us(start, now);
             if !seen_window {
@@ -161,6 +204,7 @@ impl Jumpkey {
         Ok(Startup {
             ready_ms: qpc_delta_us(start, qpc()) as f64 / 1000.0,
             saw_window: seen_window,
+            ready_event,
         })
     }
 

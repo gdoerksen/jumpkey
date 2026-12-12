@@ -57,12 +57,15 @@ pub enum Record {
         scope: String,
         scenario: String,
         pid: u32,
-        /// Spawn → ready for the first press (splash shown and closed).
-        /// `None` with `--press-during-startup`.
+        /// Spawn → ready for the first press (ready event signalled; on
+        /// older builds, splash shown and closed). `None` with
+        /// `--press-during-startup`.
         startup_ms: Option<f64>,
-        /// Whether a startup window (the splash) was seen. `false` means
-        /// pick-bench waited the full no-window timeout.
+        /// Whether a startup window (an older build's splash) was seen.
         startup_saw_window: Option<bool>,
+        /// Whether jumpkey signalled its ready event. `false` here and in
+        /// `startup_saw_window` means pick-bench waited the full timeout.
+        startup_ready_event: Option<bool>,
         /// Spawn → first overlay visible (includes the splash screen, and
         /// any failed first-press tries; see `first_press_attempts`).
         spawn_to_first_visible_ms: Option<f64>,

@@ -158,3 +158,44 @@ pub fn send_close_signal() -> Result<bool> {
         Ok(true)
     }
 }
+
+/// Prefix of the named event the running instance signals once startup
+/// is done (hotkeys registered, tray up). The full name appends the
+/// process id, so a harness that spawned jumpkey waits on *its* child
+/// and not on some other instance. `tools/pick-bench` opens this name;
+/// keep the two in step.
+pub const READY_EVENT_PREFIX: &str = r"Local\jumpkey-ready-";
+
+/// Owns the signalled ready event. Held for the life of the process so
+/// a waiter that opens it late still finds it (a named event disappears
+/// with its last handle).
+pub struct ReadyEvent(windows::Win32::Foundation::HANDLE);
+
+impl Drop for ReadyEvent {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from CreateEventW and is closed once.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Create and signal `Local\jumpkey-ready-<pid>`. Nothing in jumpkey
+/// waits on it; it exists so tools (pick-bench) know when a press will
+/// be handled, now that there is no startup window to watch.
+pub fn signal_ready() -> Result<ReadyEvent> {
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    let name: Vec<u16> = format!("{READY_EVENT_PREFIX}{}", std::process::id())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    unsafe {
+        let handle = CreateEventW(None, true, false, PCWSTR(name.as_ptr()))
+            .context("CreateEventW for ready event")?;
+        let event = ReadyEvent(handle);
+        SetEvent(event.0).context("SetEvent for ready event")?;
+        Ok(event)
+    }
+}

@@ -66,7 +66,7 @@ harness's own numbers, per scope / scenario / pattern / build.
 | `main_block_us_max` | Longest stretch jumpkey's main thread went without handling a message, hotkey → hidden. A background thread sends `WM_NULL` to jumpkey's hidden IPC window every 5 ms and times each round trip (`--no-probe` turns it off). Today a search on the main thread shows up here; roadmap step 6 moves it to a worker. |
 | `after.*` | jumpkey private bytes, working set, handles, GDI/USER objects after each press. |
 | `idle` record | jumpkey CPU over `--idle-secs` with nobody pressing anything. |
-| `process_start.startup_ms` | Spawn → ready for the first press (splash closed). Slow starts (> 5 s) are also printed. |
+| `process_start.startup_ms` | Spawn → ready for the first press (jumpkey's ready event signalled; on older builds, splash closed). Slow starts (> 5 s) are also printed. |
 | `process_start.first_press_visible_us` | The first press after jumpkey starts: one-time costs (creating the overlay). Kept out of the main stats. |
 | `process_start.first_press_attempts` | Presses needed before the first overlay appeared (up to 3, 3 s apart; a just-opened page can make jumpkey find nothing). Above 1, the first-press value is from a later try and isn't cold; the printed summary marks it. |
 
@@ -232,10 +232,12 @@ Changing one means updating pick-bench in the same PR:
    `JumpkeyIpcWindowClass_v1`) belongs to the main thread; the
    responsiveness probe sends it `WM_NULL`.
 
-Also assumed: jumpkey shows a window (the splash) while it starts and
-takes hotkeys once that's gone. pick-bench waits for a window to appear
-and then for none to be visible for 400 ms (up to 20 s). If no window
-appears within 15 s it assumes a build without a splash and goes ahead.
-(Jumpkey sometimes takes 3–5 s before its splash appears; an earlier 3 s
+Also assumed: jumpkey signals the named event `Local\jumpkey-ready-<pid>`
+once its hotkeys are registered, and pick-bench treats that (with no
+jumpkey window open) as ready. Older builds have no event but show a
+splash window while they start and take hotkeys once it's gone; for those
+pick-bench waits for a window to appear and then for none to be visible
+for 400 ms (up to 20 s). If neither appears within 15 s it goes ahead
+anyway. (Jumpkey sometimes takes 3–5 s before it's ready; an earlier 3 s
 limit pressed the hotkey before it was registered.) A second jumpkey
 exits right away when one is already running.
