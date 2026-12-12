@@ -1,5 +1,11 @@
 //! The `pick` root span and the real-usage timing recorded on it.
 //!
+//! One [`PickTrace`] per pick, from the hotkey to the pick's end. The
+//! root span is never left entered: the main thread enters it while it
+//! works on that pick (so the root's `cpu_cycles` count the main thread
+//! only), and the UI Automation worker's spans name it as their parent,
+//! so a search and an action on the worker land in the same trace.
+//!
 //! Besides timing the pick itself, each `pick` record answers "how do I
 //! actually use the picker?":
 //!
@@ -24,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::clock::{private_bytes, process_cycles, qpc, qpc_us};
 use super::{layer, machine, SessionInfo, TARGET};
+use crate::app::{PickEnd, PickSummary};
 
 /// HWND of the last foreground window seen by the hook.
 static LAST_FG_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -33,11 +40,6 @@ static LAST_FG_QPC: AtomicI64 = AtomicI64::new(0);
 thread_local! {
     /// `(qpc, queue_ms)` of the `WM_HOTKEY` the main loop is handling.
     static HOTKEY: Cell<Option<(i64, u32)>> = const { Cell::new(None) };
-    /// `(characters, backspaces)` typed into the current overlay.
-    static KEYS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
-    /// Why the current overlay closed without a pick (see
-    /// [`note_cancel`]).
-    static CANCEL: Cell<Option<&'static str>> = const { Cell::new(None) };
     /// `(end qpc, foreground hwnd)` of the previous pick.
     static LAST_PICK: Cell<Option<(i64, isize)>> = const { Cell::new(None) };
 }
@@ -55,39 +57,17 @@ pub fn note_message(message: u32, time: u32) {
     HOTKEY.with(|h| h.set(v));
 }
 
-/// A character typed into the overlay.
-pub fn note_key() {
-    KEYS.with(|k| {
-        let (c, b) = k.get();
-        k.set((c + 1, b));
-    });
-}
-
-/// The overlay closed without a pick, and why: `esc`, `click`,
-/// `focus_lost`, `wheel` or `quit`. Recorded as `cancel_by` when the
-/// pick's outcome is `cancelled`.
-pub fn note_cancel(reason: &'static str) {
-    CANCEL.with(|c| c.set(Some(reason)));
-}
-
-/// Backspace pressed in the overlay.
-pub fn note_backspace() {
-    KEYS.with(|k| {
-        let (c, b) = k.get();
-        k.set((c, b + 1));
-    });
-}
-
 /// Root of one picker trace: created when the hotkey is handled,
-/// written when dropped. Main thread only.
-pub struct Pick {
-    span: Option<tracing::span::EnteredSpan>,
+/// written when [`PickTrace::finish`]ed (or dropped) and every worker
+/// span under it has closed. Main thread only.
+pub struct PickTrace {
+    span: tracing::Span,
     foreground: isize,
     cycles_before: u64,
-    outcome_set: Cell<bool>,
+    finished: bool,
 }
 
-impl Pick {
+impl PickTrace {
     /// Start the trace for one hotkey press. `kind` is `element` or
     /// `window`.
     pub fn begin(kind: &'static str, scope: &dyn std::fmt::Debug) -> Self {
@@ -104,11 +84,12 @@ impl Pick {
         let last = LAST_PICK.with(|l| l.get());
         let since_last = last.map(|(end, _)| qpc_us(end, hotkey_qpc) / 1000);
         let same_window = last.map(|(_, hwnd)| hwnd == foreground);
-        KEYS.with(|k| k.set((0, 0)));
-        CANCEL.with(|c| c.set(None));
 
+        // An explicit root: a pick that starts while another's span is
+        // entered (a hotkey that switches pickers) is still its own trace.
         let span = tracing::info_span!(
             target: TARGET,
+            parent: None,
             "pick",
             kind,
             scope = ?scope,
@@ -118,6 +99,9 @@ impl Pick {
             modifier = Empty,
             keystrokes = Empty,
             backspaces = Empty,
+            from_cache = Empty,
+            search_queue_us = Empty,
+            reply_us = Empty,
             hotkey_source,
             queue_ms,
             since_foreground_change_ms = since_fg,
@@ -126,67 +110,82 @@ impl Pick {
             process_cpu_cycles = Empty,
             private_bytes_before = private_bytes(),
             private_bytes_after = Empty,
-        )
-        .entered();
-        tracing::info!(target: TARGET, milestone = "hotkey", at_qpc = hotkey_qpc);
+        );
+        span.in_scope(|| {
+            tracing::info!(target: TARGET, milestone = "hotkey", at_qpc = hotkey_qpc);
+        });
         Self {
-            span: Some(span),
+            span,
             foreground,
             cycles_before,
-            outcome_set: Cell::new(false),
+            finished: false,
         }
     }
 
-    fn record(&self, field: &str, value: impl tracing::Value) {
-        if let Some(s) = &self.span {
-            s.record(field, value);
+    /// The root span, as the parent of the worker's spans.
+    pub fn span(&self) -> tracing::Span {
+        self.span.clone()
+    }
+
+    /// Make the root current on this (the main) thread while the guard
+    /// lives: spans and milestones created meanwhile join this trace.
+    pub fn enter(&self) -> tracing::span::Entered<'_> {
+        self.span.enter()
+    }
+
+    /// The search's wait for the worker (`search_queue_us`) and its
+    /// reply's wait for the main loop (`reply_us`).
+    pub fn search_timing(&self, queue_us: u64, reply_us: u64) {
+        self.span.record("search_queue_us", queue_us);
+        self.span.record("reply_us", reply_us);
+    }
+
+    /// Record how the pick ended. The record is written once every
+    /// worker span under it has closed too.
+    pub fn finish(mut self, summary: &PickSummary) {
+        let s = &self.span;
+        s.record("outcome", summary.end.as_str());
+        if let PickEnd::Cancelled(by) = summary.end {
+            s.record("cancel_by", by.as_str());
         }
-    }
-
-    /// Number of hints shown.
-    pub fn count(&self, n: usize) {
-        self.record("count", n as u64);
-    }
-
-    /// How the pick ended: `picked`, `cancelled` or `empty`. A pick
-    /// dropped without one (an error path) records `error`.
-    pub fn outcome(&self, outcome: &'static str) {
-        self.outcome_set.set(true);
-        self.record("outcome", outcome);
-        if outcome == "cancelled" {
-            let by = CANCEL.with(|c| c.take()).unwrap_or("unknown");
-            self.record("cancel_by", by);
+        s.record("count", summary.count as u64);
+        s.record("from_cache", summary.from_cache);
+        s.record("keystrokes", summary.keys);
+        s.record("backspaces", summary.backspaces);
+        if let Some(m) = summary.modifier {
+            s.record("modifier", m.as_str());
         }
-    }
-
-    /// Modifier held on the completing keystroke.
-    pub fn modifier(&self, modifier: &'static str) {
-        self.record("modifier", modifier);
+        self.finished = true;
     }
 }
 
-impl Drop for Pick {
+impl Drop for PickTrace {
     fn drop(&mut self) {
-        if !self.outcome_set.get() {
-            self.record("outcome", "error");
+        if !self.finished {
+            self.span.record("outcome", "error");
         }
-        let (keys, backspaces) = KEYS.with(|k| k.get());
-        self.record("keystrokes", keys);
-        self.record("backspaces", backspaces);
-        self.record(
+        self.span.record(
             "process_cpu_cycles",
             process_cycles().saturating_sub(self.cycles_before),
         );
-        self.record("private_bytes_after", private_bytes());
+        self.span.record("private_bytes_after", private_bytes());
         LAST_PICK.with(|l| l.set(Some((qpc(), self.foreground))));
-        // Closing the root makes the layer write the trace.
-        drop(self.span.take());
-        if let Some(summary) = layer::take_summary() {
-            // Explicit target: this module's default target
-            // (`jumpkey::telemetry::pick`) is filtered out of the log
-            // along with the telemetry spans.
-            tracing::info!(target: "jumpkey", "{summary}");
-        }
+        // Closing the root (if no worker span still holds it) makes the
+        // layer write the trace.
+        drop(std::mem::replace(&mut self.span, tracing::Span::none()));
+        log_finished();
+    }
+}
+
+/// Log the one-line summary of a trace this thread just finished, if
+/// any. The main thread does it when a pick ends; the worker calls it
+/// after each job, for the traces whose last span closes there.
+pub fn log_finished() {
+    if let Some(summary) = layer::take_summary() {
+        // Explicit target: this module's default target
+        // (`jumpkey::telemetry::pick`) is filtered out of the log along
+        // with the telemetry spans.
+        tracing::info!(target: "jumpkey", "{summary}");
     }
 }
 
@@ -292,40 +291,105 @@ mod tests {
 
     #[test]
     fn pick_records_usage_and_keys() {
+        use crate::app::{CancelBy, PickModifier, ReqId};
+        use crate::scroll::PickKind;
+        let summary = |end, keys| PickSummary {
+            req: ReqId(1),
+            kind: PickKind::Element,
+            end,
+            count: 12,
+            from_cache: true,
+            keys,
+            backspaces: 1,
+            modifier: Some(PickModifier::None),
+        };
         let lines = capture(|| {
             note_message(WM_HOTKEY, unsafe { GetTickCount() });
-            {
-                let p = Pick::begin("element", &"ActiveWindow");
-                note_key();
-                note_key();
-                note_backspace();
-                p.count(12);
-                p.outcome("picked");
-            }
+            PickTrace::begin("element", &"ActiveWindow").finish(&summary(
+                PickEnd::Done(crate::app::Outcome::Done(crate::app::ActionPath::Invoke)),
+                2,
+            ));
             // A non-hotkey message clears the stash.
             note_message(0, 0);
-            let _p = Pick::begin("window", &"ActiveWindow");
-            // Dropped without an outcome → "error".
+            PickTrace::begin("element", &"ActiveWindow")
+                .finish(&summary(PickEnd::Cancelled(CancelBy::Hotkey), 0));
+            let _p = PickTrace::begin("window", &"ActiveWindow");
+            // Dropped without finishing → "error".
         });
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
         let a = &lines[0]["attributes"];
         assert_eq!(a["kind"], "element");
         assert_eq!(a["count"], 12);
         assert_eq!(a["outcome"], "picked");
         assert_eq!(a["keystrokes"], 2);
         assert_eq!(a["backspaces"], 1);
+        assert_eq!(a["from_cache"], true);
+        assert_eq!(a["modifier"], "none");
         assert_eq!(a["hotkey_source"], "message");
         assert!(a["queue_ms"].is_u64());
-        assert!(a.get("since_last_pick_ms").is_none() || a["since_last_pick_ms"].is_i64());
+        assert!(a.get("cancel_by").is_none());
         assert_eq!(lines[0]["events"][0]["name"], "hotkey");
 
         let b = &lines[1]["attributes"];
-        assert_eq!(b["kind"], "window");
-        assert_eq!(b["outcome"], "error");
+        assert_eq!(b["outcome"], "cancelled");
+        assert_eq!(b["cancel_by"], "hotkey");
         assert_eq!(b["hotkey_source"], "dispatch");
         assert!(b.get("queue_ms").is_none());
-        assert!(b["since_last_pick_ms"].is_i64());
-        assert_eq!(b["same_window_as_last_pick"], true);
-        assert_eq!(b["keystrokes"], 0);
+
+        let c = &lines[2]["attributes"];
+        assert_eq!(c["kind"], "window");
+        assert_eq!(c["outcome"], "error");
+        assert!(c["since_last_pick_ms"].is_i64());
+        assert_eq!(c["same_window_as_last_pick"], true);
+    }
+
+    #[test]
+    fn a_pick_begun_inside_another_is_its_own_trace() {
+        let lines = capture(|| {
+            let a = PickTrace::begin("element", &"ActiveWindow");
+            let entered = a.enter();
+            let b = PickTrace::begin("window", &"ActiveWindow");
+            drop(entered);
+            drop(a);
+            drop(b);
+        });
+        assert_eq!(lines.len(), 2);
+        assert_ne!(lines[0]["trace_id"], lines[1]["trace_id"]);
+    }
+
+    #[test]
+    fn worker_spans_join_the_trace_and_root_cpu_is_main_only() {
+        let lines = capture(|| {
+            let p = PickTrace::begin("element", &"ActiveWindow");
+            let parent = p.span();
+            let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+            std::thread::spawn(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    let _s = crate::tel_span!(parent: &parent, "search_job").entered();
+                    crate::tel_event!("elements_ready");
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < std::time::Duration::from_millis(30) {
+                        std::hint::black_box(0u64);
+                    }
+                })
+            })
+            .join()
+            .unwrap();
+            drop(p);
+        });
+        assert_eq!(lines.len(), 1);
+        let rec = &lines[0];
+        let job = &rec["spans"][0];
+        assert_eq!(job["name"], "search_job");
+        assert_eq!(job["parent"], 0);
+        assert_ne!(job["thread"], rec["thread"]);
+        assert!(rec["cpu_cycles"].as_u64().unwrap() < job["cpu_cycles"].as_u64().unwrap());
+        let names: Vec<_> = rec["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].clone())
+            .collect();
+        assert_eq!(names, ["hotkey", "elements_ready"]);
     }
 }

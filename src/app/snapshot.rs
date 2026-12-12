@@ -156,6 +156,18 @@ impl<H> Snapshot<H> {
         layout_order::sort_by_proximity(&mut self.elements, anchor);
     }
 
+    /// The same snapshot with its handle table wrapped or converted by
+    /// `f` (for a shell that keeps several kinds of handle). Elements,
+    /// slots and the id are unchanged.
+    pub fn map_handle<H2>(self, f: impl FnOnce(H) -> H2) -> Snapshot<H2> {
+        Snapshot {
+            id: self.id,
+            elements: self.elements,
+            handle: f(self.handle),
+            from_cache: self.from_cache,
+        }
+    }
+
     /// Give up the snapshot for the element at `index` (in label
     /// order). `None` when `index` is out of range.
     pub fn choose(mut self, index: usize) -> Option<Chosen<H>> {
@@ -199,6 +211,16 @@ impl<H> Chosen<H> {
     /// The backend's handle table.
     pub fn handle(&self) -> &H {
         &self.handle
+    }
+
+    /// The same choice with its handle table unwrapped or converted by
+    /// `f` (see [`Snapshot::map_handle`]).
+    pub fn map_handle<H2>(self, f: impl FnOnce(H) -> H2) -> Chosen<H2> {
+        Chosen {
+            snapshot: self.snapshot,
+            element: self.element,
+            handle: f(self.handle),
+        }
     }
 }
 

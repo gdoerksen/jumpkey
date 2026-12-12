@@ -40,7 +40,7 @@ mod pick;
 #[cfg(all(feature = "telemetry", windows))]
 pub use layer::{layer, shutdown, TelemetryGuard, TelemetryLayer};
 #[cfg(all(feature = "telemetry", windows))]
-pub use pick::{note_backspace, note_cancel, note_key, note_message, start, Pick, Started};
+pub use pick::{log_finished, note_message, start, PickTrace, Started};
 
 /// `tracing` target of every telemetry span and event. The normal log
 /// filters it out; only the telemetry layer listens to it.
@@ -48,7 +48,10 @@ pub const TARGET: &str = "jumpkey::telemetry";
 
 /// Version of the JSON record format. Bump when a field is renamed or
 /// removed, or its meaning changes (adding fields doesn't need a bump).
-pub const SCHEMA: u32 = 1;
+///
+/// 2: the search and the action run on a worker thread; the root's
+/// `cpu_cycles` count the main thread only.
+pub const SCHEMA: u32 = 2;
 
 /// Config facts written once per session in the `session` record.
 #[derive(Debug, Clone, Default)]
@@ -92,27 +95,35 @@ impl NoSpan {
 
 #[cfg(not(all(feature = "telemetry", windows)))]
 mod off {
-    use super::SessionInfo;
+    use super::{NoSpan, SessionInfo};
+    use crate::app::PickSummary;
 
     /// Root of one picker trace. No-op without the `telemetry` feature.
     #[derive(Debug, Default)]
-    pub struct Pick;
+    pub struct PickTrace;
 
-    impl Pick {
+    impl PickTrace {
         /// Start a trace for one hotkey press.
         #[inline(always)]
         pub fn begin(_kind: &'static str, _scope: &dyn std::fmt::Debug) -> Self {
-            Pick
+            PickTrace
         }
-        /// Number of hints shown.
+        /// The root span, as the parent of the worker's spans.
         #[inline(always)]
-        pub fn count(&self, _n: usize) {}
-        /// How the pick ended: `picked`, `cancelled`, `empty`.
+        pub fn span(&self) -> tracing::Span {
+            tracing::Span::none()
+        }
+        /// Make the root current while the guard lives.
         #[inline(always)]
-        pub fn outcome(&self, _outcome: &'static str) {}
-        /// Modifier held on the completing keystroke.
+        pub fn enter(&self) -> NoSpan {
+            NoSpan
+        }
+        /// The search's queue and reply waits.
         #[inline(always)]
-        pub fn modifier(&self, _modifier: &'static str) {}
+        pub fn search_timing(&self, _queue_us: u64, _reply_us: u64) {}
+        /// Record how the pick ended.
+        #[inline(always)]
+        pub fn finish(self, _summary: &PickSummary) {}
     }
 
     /// Handle returned by [`start`]; no-op without the feature.
@@ -129,17 +140,9 @@ mod off {
     #[inline(always)]
     pub fn note_message(_message: u32, _time: u32) {}
 
-    /// A character typed into the overlay.
+    /// Log the summary of a trace this thread just finished.
     #[inline(always)]
-    pub fn note_key() {}
-
-    /// Backspace pressed in the overlay.
-    #[inline(always)]
-    pub fn note_backspace() {}
-
-    /// The overlay closed without a pick, and why.
-    #[inline(always)]
-    pub fn note_cancel(_reason: &'static str) {}
+    pub fn log_finished() {}
 
     /// Flush open traces before exit.
     #[inline(always)]
@@ -147,9 +150,7 @@ mod off {
 }
 
 #[cfg(not(all(feature = "telemetry", windows)))]
-pub use off::{
-    note_backspace, note_cancel, note_key, note_message, shutdown, start, Pick, Started,
-};
+pub use off::{log_finished, note_message, shutdown, start, PickTrace, Started};
 
 // ---------------------------------------------------------------------------
 // Macros
@@ -266,7 +267,7 @@ mod schema_tests {
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY;
 
-    use super::{clock, layer, machine, pick, Pick, SessionInfo};
+    use super::{clock, layer, machine, pick, PickTrace, SessionInfo};
 
     const EXAMPLE: &str = include_str!("../../bench/schema-example.jsonl");
 
@@ -321,54 +322,101 @@ mod schema_tests {
         }
     }
 
-    fn fake_pick(kind: &'static str, outcome: &'static str) {
+    /// A pick as the main loop and the UI Automation worker record it:
+    /// the main thread enters the root while it works on the pick, the
+    /// worker's spans name it as their parent.
+    fn fake_pick(kind: &'static str, cancelled: bool) {
+        use crate::app::{
+            ActionPath, CancelBy, Outcome, PickEnd, PickModifier, PickSummary, ReqId,
+        };
+        use crate::scroll::PickKind;
+
         // SAFETY: no preconditions.
         pick::note_message(WM_HOTKEY, unsafe { GetTickCount() });
-        let p = Pick::begin(kind, &"ActiveWindow");
+        let p = PickTrace::begin(kind, &"ActiveWindow");
+        let element = kind == "element";
         {
+            let _e = p.enter();
             let _s = crate::tel_span!("refresh_layout", rebuilt = false).entered();
+            drop(_s);
+            if element {
+                let _s = crate::tel_span!("capture_ctx").entered();
+                drop(_s);
+                crate::tel_event!("enum_start");
+            }
         }
-        if kind == "element" {
-            crate::tel_event!("enum_start");
-            let e = crate::tel_span!("enumerate", cache = "miss", collected = 3u64).entered();
+        let on_worker = |f: Box<dyn FnOnce() + Send>| {
+            let dispatch = tracing::dispatcher::get_default(|d| d.clone());
+            std::thread::spawn(move || tracing::dispatcher::with_default(&dispatch, f))
+                .join()
+                .unwrap()
+        };
+        if element {
+            let parent = p.span();
+            on_worker(Box::new(move || {
+                let _j =
+                    crate::tel_span!(parent: &parent, "search_job", queue_us = 40u64).entered();
+                let e = crate::tel_span!("enumerate", cache = "miss", collected = 3u64).entered();
+                {
+                    let _w = crate::tel_span!(
+                        "walk",
+                        kind = "browser",
+                        foreground = true,
+                        process.executable.name = "vivaldi.exe",
+                        visited = 10u64
+                    )
+                    .entered();
+                    let _s = crate::tel_span!("search").entered();
+                }
+                drop(e);
+                crate::tel_event!("elements_ready");
+            }));
+            p.search_timing(40, 15);
+        }
+        {
+            let _e = p.enter();
+            if element {
+                crate::tel_event!("labels_ready");
+            }
             {
-                let _w = crate::tel_span!(
-                    "walk",
-                    kind = "browser",
-                    foreground = true,
-                    process.executable.name = "vivaldi.exe",
-                    visited = 10u64
+                let _s = crate::tel_span!("render").entered();
+            }
+            crate::tel_event!("first_ulw");
+            crate::tel_event!("shown");
+            crate::tel_event!("key_complete");
+        }
+        let end = if cancelled {
+            PickEnd::Cancelled(CancelBy::Esc)
+        } else {
+            let parent = p.span();
+            on_worker(Box::new(move || {
+                let _s = crate::tel_span!(
+                    parent: &parent,
+                    "perform",
+                    action = "Invoke",
+                    queue_us = 20u64,
+                    invoke_path = "Invoke",
+                    ok = true
                 )
                 .entered();
-                let _s = crate::tel_span!("search").entered();
-            }
-            drop(e);
-            crate::tel_event!("elements_ready");
-            crate::tel_event!("labels_ready");
-        }
-        {
-            let _s = crate::tel_span!("render").entered();
-        }
-        crate::tel_event!("first_ulw");
-        crate::tel_event!("shown");
-        super::note_key();
-        crate::tel_event!("key_complete");
-        if outcome == "cancelled" {
-            super::note_cancel("esc");
-        }
-        p.count(3);
-        p.outcome(outcome);
-        if kind == "element" {
-            p.modifier("none");
-            let _s = crate::tel_span!(
-                "perform",
-                action = "Invoke",
-                invoke_path = "Invoke",
-                ok = true
-            )
-            .entered();
-            crate::tel_event!("action_done");
-        }
+                crate::tel_event!("action_done");
+            }));
+            PickEnd::Done(Outcome::Done(ActionPath::Invoke))
+        };
+        p.finish(&PickSummary {
+            req: ReqId(1),
+            kind: if element {
+                PickKind::Element
+            } else {
+                PickKind::Window
+            },
+            end,
+            count: 3,
+            from_cache: false,
+            keys: 1,
+            backspaces: 0,
+            modifier: element.then_some(PickModifier::None),
+        });
     }
 
     /// A scroll mode session as `windows::scroll::session` records it.
@@ -397,9 +445,9 @@ mod schema_tests {
         clock::calibrate_now();
         pick::record_foreground(0x5151, clock::qpc());
         let lines = layer::tests::capture(|| {
-            fake_pick("element", "picked"); // warm-up: gives the next a "last pick"
-            fake_pick("element", "picked");
-            fake_pick("window", "cancelled");
+            fake_pick("element", false); // warm-up: gives the next a "last pick"
+            fake_pick("element", false);
+            fake_pick("window", true);
             fake_scroll();
         });
         assert_eq!(lines.len(), 4);

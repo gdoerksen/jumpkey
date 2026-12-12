@@ -8,6 +8,11 @@
 //! thread and wakes it. Every reply echoes its job's [`ReqId`], so the
 //! machine can drop replies for picks that were cancelled meanwhile.
 //!
+//! Each job carries its pick's telemetry span, so the worker's spans
+//! (`search_job`, `perform`) land in the pick's trace. The span is
+//! dropped before the reply is sent, so the trace closes on the thread
+//! that ends the pick.
+//!
 //! A job that panics still gets a reply (an error), and the worker
 //! keeps serving: otherwise the pick would wait for a reply forever and
 //! every later pick would queue behind a thread that is gone.
@@ -32,6 +37,8 @@ pub enum Job<H> {
         search: SearchRequest,
         /// When the job was sent (telemetry `search_queue_us`).
         queued_at: Instant,
+        /// The pick's telemetry span (`Span::none()` when untraced).
+        trace: tracing::Span,
     },
     /// Act on a chosen element.
     Perform {
@@ -45,27 +52,37 @@ pub enum Job<H> {
         check: PreCheck,
         /// When the job was sent.
         queued_at: Instant,
+        /// The pick's telemetry span.
+        trace: tracing::Span,
     },
 }
 
 impl<H> Job<H> {
-    /// A search for `req`, sent now.
-    pub fn search(req: &Request) -> Self {
+    /// A search for `req`, sent now, traced under `trace`.
+    pub fn search(req: &Request, trace: tracing::Span) -> Self {
         Self::Search {
             req: req.id,
             search: req.search,
             queued_at: Instant::now(),
+            trace,
         }
     }
 
-    /// An action for `req`, sent now.
-    pub fn perform(req: ReqId, chosen: Chosen<H>, action: Action, check: PreCheck) -> Self {
+    /// An action for `req`, sent now, traced under `trace`.
+    pub fn perform(
+        req: ReqId,
+        chosen: Chosen<H>,
+        action: Action,
+        check: PreCheck,
+        trace: tracing::Span,
+    ) -> Self {
         Self::Perform {
             req,
             chosen,
             action,
             check,
             queued_at: Instant::now(),
+            trace,
         }
     }
 }
@@ -77,6 +94,8 @@ pub struct JobTiming {
     pub queued: Duration,
     /// Running it.
     pub ran: Duration,
+    /// When it finished: the reply's wait for the main loop starts here.
+    pub finished: Instant,
 }
 
 /// The worker's answer to one job.
@@ -141,10 +160,20 @@ pub fn serve<S: ElementSource>(
                 req,
                 search,
                 queued_at,
+                trace,
             } => {
+                let span = crate::tel_span!(
+                    parent: &trace,
+                    "search_job",
+                    queue_us = micros(started.saturating_duration_since(queued_at))
+                )
+                .entered();
                 let result = catch_unwind(AssertUnwindSafe(|| source.search(&search)))
                     .unwrap_or_else(|panic| Err(anyhow::anyhow!(panicked("search", &panic))))
                     .map_err(|e| format!("{e:#}"));
+                crate::tel_event!("elements_ready");
+                drop(span);
+                drop(trace);
                 reply(Reply::Searched {
                     req,
                     result,
@@ -157,13 +186,27 @@ pub fn serve<S: ElementSource>(
                 action,
                 check,
                 queued_at,
+                trace,
             } => {
+                let span = crate::tel_span!(
+                    parent: &trace,
+                    "perform",
+                    action = ?action,
+                    queue_us = micros(started.saturating_duration_since(queued_at)),
+                    invoke_path = tracing::field::Empty,
+                    ok = tracing::field::Empty
+                )
+                .entered();
                 let outcome =
                     catch_unwind(AssertUnwindSafe(|| source.perform(&chosen, &action, check)))
                         .unwrap_or_else(|panic| Outcome::Failed(panicked("action", &panic)));
+                crate::tel_record!(span, "ok", outcome.is_done());
+                crate::tel_event!("action_done");
                 // The chosen element's handles go with the job; drop
                 // them here, on the thread that owns the source.
                 drop(chosen);
+                drop(span);
+                drop(trace);
                 reply(Reply::Performed {
                     req,
                     outcome,
@@ -172,6 +215,11 @@ pub fn serve<S: ElementSource>(
             }
         }
     }
+}
+
+#[cfg_attr(not(all(feature = "telemetry", windows)), allow(dead_code))]
+fn micros(d: Duration) -> u64 {
+    d.as_micros().min(u128::from(u64::MAX)) as u64
 }
 
 /// Log a job's panic and describe it for the reply.
@@ -186,9 +234,11 @@ fn panicked(job: &str, panic: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 fn timing(queued_at: Instant, started: Instant) -> JobTiming {
+    let finished = Instant::now();
     JobTiming {
         queued: started.saturating_duration_since(queued_at),
-        ran: started.elapsed(),
+        ran: finished.saturating_duration_since(started),
+        finished,
     }
 }
 
@@ -245,18 +295,25 @@ mod tests {
     fn jobs_run_in_order_and_replies_echo_their_request() {
         let mut fake = Fake::default();
         let (tx, rx) = mpsc::channel();
-        tx.send(Job::search(&request(1, ScopeMode::ActiveWindow)))
-            .unwrap();
+        tx.send(Job::search(
+            &request(1, ScopeMode::ActiveWindow),
+            tracing::Span::none(),
+        ))
+        .unwrap();
         let chosen = snapshot(&["ok", "help"]).choose(1).unwrap();
         tx.send(Job::perform(
             ReqId(2),
             chosen,
             Action::Invoke,
             PreCheck::Skip,
+            tracing::Span::none(),
         ))
         .unwrap();
-        tx.send(Job::search(&request(3, ScopeMode::AllWindows)))
-            .unwrap();
+        tx.send(Job::search(
+            &request(3, ScopeMode::AllWindows),
+            tracing::Span::none(),
+        ))
+        .unwrap();
         drop(tx);
 
         let mut replies = Vec::new();
@@ -286,6 +343,7 @@ mod tests {
             timing: JobTiming {
                 queued: Duration::ZERO,
                 ran: Duration::ZERO,
+                finished: Instant::now(),
             },
         };
         assert!(matches!(
@@ -307,6 +365,7 @@ mod tests {
             snap.choose(0).unwrap(),
             Action::Invoke,
             PreCheck::Skip,
+            tracing::Span::none(),
         );
         serve(&mut fake, [job], |_| {
             assert_eq!(
@@ -341,14 +400,15 @@ mod tests {
     fn a_panicking_job_is_answered_and_the_worker_goes_on() {
         let mut source = Explodes { armed: true };
         let jobs = [
-            Job::search(&request(1, ScopeMode::ActiveWindow)),
+            Job::search(&request(1, ScopeMode::ActiveWindow), tracing::Span::none()),
             Job::perform(
                 ReqId(2),
                 snapshot(&["ok"]).choose(0).unwrap(),
                 Action::Invoke,
                 PreCheck::Skip,
+                tracing::Span::none(),
             ),
-            Job::search(&request(3, ScopeMode::ActiveWindow)),
+            Job::search(&request(3, ScopeMode::ActiveWindow), tracing::Span::none()),
         ];
         let mut replies = Vec::new();
         serve(&mut source, jobs, |r| replies.push(r));

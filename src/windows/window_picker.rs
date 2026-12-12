@@ -6,15 +6,10 @@
 //! 1. [`enumerate_visible`] walks every top-level HWND with [`EnumWindows`]
 //!    and filters out the noise (cloaked UWP shells, tool windows, the
 //!    desktop, zero-size or off-screen windows).
-//! 2. [`pick`] generates short labels via [`crate::HintEngine`], shows the
-//!    overlay with [`crate::windows::overlay::pick_hint`], and on success
-//!    returns the chosen window's HWND.
+//! 2. [`window_hints`] places each window's label on its frame, with its
+//!    title beside it. The pick machine (`crate::app`) shows them and
+//!    reads the keys, like the element picker's.
 //! 3. [`focus`] brings the chosen window to the foreground.
-//!
-//! The picker is intentionally agnostic to *what* you do with the chosen
-//! window — `main.rs` calls [`focus`] after [`pick`], but a future
-//! "navigate inside this window" mode could chain into the element picker
-//! instead.
 
 use anyhow::{Context, Result};
 
@@ -28,8 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
-use crate::windows::overlay::{pick_hint, Hint, HintStyle};
-use crate::{Bounds, HintEngine};
+use crate::windows::overlay::Hint;
+use crate::Bounds;
 
 /// Metadata about a candidate top-level window.
 #[derive(Debug, Clone)]
@@ -262,61 +257,24 @@ pub(crate) unsafe fn visible_frame(hwnd: HWND) -> Option<Bounds> {
     })
 }
 
-/// Show the window picker overlay and return the chosen window's HWND, or
-/// `None` if the user cancelled / no candidates exist. Uses the default
-/// hint engine and window style — call [`pick_with_style`] when the
-/// caller needs to inject a config-driven style.
-///
-/// The labels are placed at the top-left of each window's visible frame
-/// (i.e. anchored to the title bar), which is predictable and rarely
-/// hidden by the window's own content.
-pub fn pick(windows: Vec<TopLevelWindow>) -> Result<Option<TopLevelWindow>> {
-    pick_with(windows, &HintEngine::default(), HintStyle::windows())
-}
-
-/// Variant of [`pick`] that uses a caller-provided [`HintStyle`]. The
-/// hint alphabet still comes from the default engine — Settings only
-/// exposes alphabet via the element picker side, but both pickers share
-/// it so behaviour stays consistent.
-pub fn pick_with_style(
-    windows: Vec<TopLevelWindow>,
-    style: HintStyle,
-) -> Result<Option<TopLevelWindow>> {
-    pick_with(windows, &HintEngine::default(), style)
-}
-
-/// Fully-parameterised picker. Used internally by [`pick`] and
-/// [`pick_with_style`]; exposed in case future callers need to override
-/// both the engine and the style at the same time.
-pub fn pick_with(
-    windows: Vec<TopLevelWindow>,
-    engine: &HintEngine,
-    style: HintStyle,
-) -> Result<Option<TopLevelWindow>> {
-    if windows.is_empty() {
-        return Ok(None);
-    }
-
-    let labels = engine.generate(windows.len());
-    let hints: Vec<Hint> = windows
-        .iter()
-        .zip(labels.iter())
+/// The window picker's hints: `labels[i]` at the top-left of
+/// `windows[i]`'s visible frame (anchored to the title bar, which is
+/// predictable and rarely hidden by the window's own content), with
+/// the window's title in a pill beside it, so two maximized windows on
+/// one monitor can be told apart.
+pub fn window_hints<'a>(
+    windows: impl IntoIterator<Item = &'a TopLevelWindow>,
+    labels: &[String],
+) -> Vec<Hint> {
+    windows
+        .into_iter()
+        .zip(labels)
         .map(|(w, l)| Hint {
             bounds: w.bounds,
             label: l.clone(),
-            // Title pill makes window picker readable when two maximized
-            // windows on the same monitor would otherwise share an anchor.
             extra: Some(w.title.clone()),
         })
-        .collect();
-
-    // Modifier keys are meaningless for the window picker — focusing a
-    // window doesn't have a "double-click" or "right-click" variant.
-    // Discard the modifier and use the index only.
-    match pick_hint(hints, style)? {
-        Some(result) => Ok(Some(windows.into_iter().nth(result.index).unwrap())),
-        None => Ok(None),
-    }
+        .collect()
 }
 
 /// Bring the given window to the foreground, restoring it first if it was

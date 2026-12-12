@@ -44,7 +44,7 @@ pub use machine::{
     CancelBy, Command, Effect, Event, Input, Labeler, Machine, PickEnd, PickSummary, ReqId, Request,
 };
 pub use pick::{PickKey, PickSession, PickStep};
-pub use snapshot::{number_slots, Chosen, SlotTable, Snapshot, SnapshotId};
+pub use snapshot::{id_for_slot, number_slots, slot_of, Chosen, SlotTable, Snapshot, SnapshotId};
 pub use source::{
     ActionPath, ElementSource, Outcome, PickContext, PreCheck, SearchRequest, StaleReason,
     WindowRef,
