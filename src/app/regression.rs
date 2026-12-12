@@ -6,7 +6,9 @@
 //! action landed on B's control with the same number. These tests run a
 //! fake source through [`get_or_walk`] with a mock clock, in the same
 //! shape as the Windows backend's active-window search, so the cache,
-//! the snapshot and the chosen element are the real ones.
+//! the snapshot and the chosen element are the real ones. The last test
+//! runs the same reproduction through the state machine, the driver
+//! and the worker loop.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -220,4 +222,94 @@ fn a_prewarm_entry_is_never_served_to_a_pick() {
     let walks_before = d.walks();
     assert_eq!(pick(&mut d, A, 0), ("a-ok", false));
     assert_eq!(d.walks(), walks_before + 1);
+}
+
+mod through_the_machine {
+    //! The #22 reproduction with every core piece in the path: hotkey
+    //! command, worker search over the real cache, labels sorted by the
+    //! labeler, a typed label, worker perform.
+
+    use super::*;
+    use crate::app::driver::{Driver, Ports};
+    use crate::app::machine::tests::{key, ReverseLabeler};
+    use crate::app::machine::{Command, Effect, Event, Labeler, PickEnd, Request};
+    use crate::app::worker::{serve, Job};
+    use crate::app::Hint;
+    use crate::scroll::PickKind;
+
+    /// Runs each worker job at once on the fake desktop.
+    struct SyncPorts {
+        desktop: FakeDesktop,
+        labeler: ReverseLabeler,
+        ends: Vec<PickEnd>,
+        from_cache: Vec<bool>,
+    }
+
+    impl SyncPorts {
+        fn run(&mut self, job: Job<Names>) -> Option<Event<Names>> {
+            let mut event = None;
+            serve(&mut self.desktop, [job], |r| event = Some(r.into_event()));
+            event
+        }
+    }
+
+    impl Labeler<Names> for SyncPorts {
+        fn label(&mut self, req: &Request, snapshot: &mut Snapshot<Names>) -> Vec<Hint> {
+            self.from_cache.push(snapshot.from_cache());
+            self.labeler.label(req, snapshot)
+        }
+    }
+
+    impl Ports<Names> for SyncPorts {
+        fn apply(&mut self, effect: Effect<Names>) -> Option<Event<Names>> {
+            match effect {
+                Effect::BeginSearch(req) => self.run(Job::search(&req)),
+                Effect::Perform {
+                    req,
+                    chosen,
+                    action,
+                    ..
+                } => self.run(Job::perform(req, chosen, action, PreCheck::Skip)),
+                Effect::EndPick(s) => {
+                    self.ends.push(s.end);
+                    None
+                }
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_cache_hit_after_another_window_acts_on_its_own_element() {
+        let mut d = Driver::new();
+        let mut p = SyncPorts {
+            desktop: desktop(),
+            labeler: ReverseLabeler::default(),
+            ends: Vec::new(),
+            from_cache: Vec::new(),
+        };
+        // Labels go right to left: in A, `b` is on a-cancel; in B, `b`
+        // is on b-delete.
+        for window in [A, B, A] {
+            d.handle(
+                Event::Command(Command::Pick {
+                    kind: PickKind::Element,
+                    search: req(window),
+                }),
+                &mut p,
+            );
+            d.handle(Event::Input(key('b')), &mut p);
+        }
+        assert_eq!(
+            *p.desktop.performed.borrow(),
+            ["a-cancel", "b-delete", "a-cancel"]
+        );
+        assert_eq!(p.from_cache, [false, false, true]);
+        assert_eq!(p.desktop.walks(), 2);
+        assert!(p
+            .ends
+            .iter()
+            .all(|e| matches!(e, PickEnd::Done(o) if o.is_done())));
+        assert_eq!(d.machine().state_name(), "idle");
+    }
 }
