@@ -48,7 +48,6 @@ use jumpkey::windows::{
     },
     settings_window,
     single_instance::InstanceGuard,
-    splash_screen::SplashScreen,
     startup,
     tray::{Tray, TrayCommand},
     window_picker,
@@ -69,6 +68,10 @@ struct Cli {
     /// share log") or when the file has grown larger than the user
     /// is comfortable keeping around.
     clear_logs: bool,
+    /// Started by the Windows "launch at login" entry (see
+    /// [`startup::AUTOSTART_FLAG`]). Suppresses the "jumpkey is running"
+    /// tray balloon so signing in stays quiet.
+    autostart: bool,
 }
 
 fn main() -> ExitCode {
@@ -131,6 +134,7 @@ fn parse_args() -> Result<Option<Cli>, ExitCode> {
             "--no-tray" => cli.no_tray = true,
             "--close" | "--quit" => cli.close = true,
             "--clear-logs" => cli.clear_logs = true,
+            "--autostart" => cli.autostart = true,
             other => {
                 eprintln!("jumpkey: unknown argument: {other}");
                 eprintln!("Try 'jumpkey --help' for a list of options.");
@@ -157,6 +161,7 @@ fn print_help() {
     println!("        --close       Cleanly shut down a running jumpkey instance and exit");
     println!("                      (alias: --quit)");
     println!("        --clear-logs  Delete the on-disk log files and exit");
+    println!("        --autostart   Launched at login: skip the \"jumpkey is running\" balloon");
     println!();
     println!("DEFAULT HOTKEYS:");
     println!("    Ctrl+Shift+Space  Pick element in foreground window");
@@ -197,19 +202,6 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
             // Exit successfully so launchers / autostart shims don't show
             // an error dialog when the user double-clicks twice.
             return Ok(());
-        }
-    };
-
-    // Show splash screen during initialization. Track when it appeared so
-    // we can enforce a minimum display time below — on fast machines the
-    // rest of init finishes in <100ms and the splash would otherwise
-    // flash by too quickly for the user to register.
-    let splash_shown_at = std::time::Instant::now();
-    let splash = match SplashScreen::show() {
-        Ok(s) => Some(s),
-        Err(e) => {
-            tracing::warn!(error = ?e, "failed to show splash screen; continuing anyway");
-            None
         }
     };
 
@@ -357,63 +349,26 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
     println!();
     println!("Switch focus to any app, then press a leader.");
 
-    // Keep the splash visible for at least 2.5s so the user actually sees
-    // the brand mark on fast machines where init completes in <100ms.
-    // Pump messages while we wait so the splash stays painted.
-    let mut reload_pending = false;
-    if splash.is_some() {
-        const MIN_SPLASH_MS: u128 = 2500;
-        let elapsed = splash_shown_at.elapsed().as_millis();
-        if elapsed < MIN_SPLASH_MS {
-            let remaining = MIN_SPLASH_MS - elapsed;
-            let deadline =
-                std::time::Instant::now() + std::time::Duration::from_millis(remaining as u64);
-            use ::windows::Win32::UI::WindowsAndMessaging::{
-                DispatchMessageW as DM, PeekMessageW as PM, TranslateMessage as TM, MSG as M,
-                PM_REMOVE as PMR,
-            };
-            let mut m = M::default();
-            while std::time::Instant::now() < deadline {
-                unsafe {
-                    while PM(&mut m, None, 0, 0, PMR).as_bool() {
-                        // Dispatching a NULL-hwnd thread message drops it, so
-                        // remember a config reload and replay it below.
-                        if m.hwnd.0.is_null() && m.message == WM_USER_RELOAD_CONFIG {
-                            reload_pending = true;
-                            continue;
-                        }
-                        let _ = TM(&m);
-                        DM(&m);
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(16));
-            }
+    // No splash window: hotkeys work as soon as they're registered. A
+    // manual start gets a tray balloon instead (#49); a launch at login
+    // stays quiet. Entries written before `--autostart` existed are
+    // rewritten first so the next login is recognised as one.
+    if let Err(e) = startup::refresh_if_enabled() {
+        tracing::warn!(error = ?e, "couldn't check the Windows startup entry");
+    }
+    if let Some(tray) = tray.as_ref().filter(|_| !cli.autostart) {
+        if let Err(e) = tray.show_running_balloon(&config.hotkeys) {
+            tracing::warn!(error = ?e, "couldn't show the startup balloon");
         }
     }
-    drop(splash);
-
-    // The splash loop above dispatched any WM_HOTKEY / tray messages that
-    // arrived meanwhile, so their actions are already queued on the crates'
-    // channels — but the main loop only polls those after `GetMessageW`
-    // returns. Post a no-op thread message so it wakes immediately and
-    // drains them, instead of waiting for some unrelated message. A config
-    // reload swallowed by the splash loop is replayed first (its branch
-    // `continue`s before polling, hence the WM_NULL after it).
-    {
-        use ::windows::Win32::Foundation::{LPARAM, WPARAM};
-        use ::windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
-        let wake = |message: u32| {
-            if let Err(e) =
-                unsafe { PostThreadMessageW(main_thread_id, message, WPARAM(0), LPARAM(0)) }
-            {
-                tracing::debug!(error = ?e, message, "failed to post post-splash wake message");
-            }
-        };
-        if reload_pending {
-            wake(WM_USER_RELOAD_CONFIG);
+    let _ready = match ipc::signal_ready() {
+        Ok(r) => Some(r),
+        Err(e) => {
+            tracing::debug!(error = ?e, "ready event unavailable");
+            None
         }
-        wake(WM_NULL);
-    }
+    };
+    tracing::info!(autostart = cli.autostart, "startup complete");
 
     let mut runtime = Runtime {
         hint_engine,

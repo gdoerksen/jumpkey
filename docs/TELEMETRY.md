@@ -90,7 +90,7 @@ fully handled (after the action ran, or after Esc).
 | `cancel_by` | Only when `outcome` is `cancelled`: how the overlay was closed. `esc`: Esc pressed. `click`: focus moved away within 1 s of a mouse button press (a click outside the badges). `focus_lost`: focus moved away with no recent click (Alt+Tab, the Windows key, another window taking focus). `wheel`: the mouse wheel was turned. `quit`: jumpkey's message loop ended. `unknown`: none of these was recorded. |
 | `modifier` | Modifier on the completing keystroke: `none`, `ctrl`, `shift` (element picker). |
 | `keystrokes`, `backspaces` | Characters typed and backspaces pressed in the overlay. |
-| `hotkey_source` | `message`: `WM_HOTKEY` was seen by the main loop and `queue_ms` / the `hotkey` milestone are exact. `dispatch`: it arrived through another message loop (splash screen, Settings, an open overlay), so the `hotkey` milestone is the handler start. |
+| `hotkey_source` | `message`: `WM_HOTKEY` was seen by the main loop and `queue_ms` / the `hotkey` milestone are exact. `dispatch`: it arrived through another message loop (Settings, an open overlay), so the `hotkey` milestone is the handler start. |
 | `queue_ms` | How long `WM_HOTKEY` waited in the queue before the main loop got it. |
 | `since_foreground_change_ms` | Time since a different window last came to the front. Focus returning to the same window (e.g. when the overlay closes) doesn't count as a change. Absent until the first change after startup. |
 | `since_last_pick_ms` | Time since the previous press finished. Absent for the first press. |

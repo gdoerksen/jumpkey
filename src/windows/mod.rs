@@ -21,7 +21,6 @@ pub mod prewarm;
 pub mod scroll;
 pub mod settings_window;
 pub mod single_instance;
-pub mod splash_screen;
 pub mod startup;
 pub mod tray;
 #[cfg(feature = "telemetry")]

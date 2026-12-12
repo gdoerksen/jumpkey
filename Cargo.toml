@@ -94,8 +94,6 @@ tray-icon = { version = "0.22", default-features = false }
 # reload. Only used on Windows in practice (the rest of the watcher
 # code is `cfg(windows)`-gated) but `notify` itself is portable.
 notify = "6"
-# PNG image decoding for splash screen and tray icon.
-png = "0.17"
 
 [features]
 # Exposes `jumpkey::windows::overlay::bench` for the criterion benchmarks.
@@ -109,6 +107,8 @@ telemetry = ["dep:serde_json"]
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }
+# PNG encoding for the label_compare example's screenshots.
+png = "0.17"
 
 [[bench]]
 name = "overlay_render"

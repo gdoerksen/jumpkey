@@ -455,7 +455,8 @@ fn run_block(
             None
         } else {
             let s = jk.wait_startup(STARTUP_TIMEOUT)?;
-            if s.ready_ms > SLOW_STARTUP_MS || !s.saw_window {
+            let signalled = s.saw_window || s.ready_event;
+            if s.ready_ms > SLOW_STARTUP_MS || !signalled {
                 ctx.slow_startups.push((
                     build.label.clone(),
                     scope.into(),
@@ -465,14 +466,14 @@ fn run_block(
                 println!(
                     "   note: jumpkey took {:.1} s to start{}",
                     s.ready_ms / 1000.0,
-                    if s.saw_window {
+                    if signalled {
                         ""
                     } else {
-                        " (no splash seen)"
+                        " (no ready event or splash seen)"
                     }
                 );
             }
-            // The splash may have taken the foreground: focus the target
+            // An older build's splash may have taken the foreground: focus the target
             // again right before the first press.
             window::focus(target.hwnd)?;
             pump_sleep(Duration::from_millis(500));
@@ -522,6 +523,7 @@ fn run_block(
             pid: jk.pid(),
             startup_ms: startup.map(|s| s.ready_ms),
             startup_saw_window: startup.map(|s| s.saw_window),
+            startup_ready_event: startup.map(|s| s.ready_event),
             spawn_to_first_visible_ms: Some(jk.since_spawn_ms(first_visible_qpc)),
             first_press_visible_us: Some(first_us),
             first_press_attempts: Some(first_attempts),

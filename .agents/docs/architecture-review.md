@@ -1996,7 +1996,9 @@ Another reason to settle #26 first.
 
 ## 49. A 2.5-second splash on every start, with hotkeys queued behind it
 
-> **Status (2026-11-21):** **changed.** Since PR #24 the splash loop dispatches hotkeys and the main loop drains them right after the splash, so presses are no longer lost; they still fire after the splash ends. Separately, startup sometimes stalls 3–5 s before the splash appears (#52).
+> **Status (2026-12-11):** **fixed** on `feat/tray-balloon`: the splash is replaced by a tray balloon on manual starts (none at login, via `--autostart`), so hotkeys work as soon as startup finishes.
+>
+> **Earlier status (2026-11-21):** **changed.** Since PR #24 the splash loop dispatches hotkeys and the main loop drains them right after the splash, so presses are no longer lost; they still fire after the splash ends. Separately, startup sometimes stalls 3–5 s before the splash appears (#52).
 
 `run_windows` keeps the splash visible for at least 2.5 s (`MIN_SPLASH_MS`)
 **on every start**, including **launch at login**. During that time,

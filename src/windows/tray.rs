@@ -163,6 +163,25 @@ impl Tray {
         let _ = self.tray.set_tooltip(Some(tooltip));
     }
 
+    /// Pop a "jumpkey is running" balloon from the tray icon listing the
+    /// configured chords. Windows 10/11 shows it as a toast. This replaces
+    /// the old startup splash window: it doesn't block hotkeys, and the
+    /// shell drops it when Focus Assist / Do Not Disturb is on.
+    ///
+    /// Best-effort: failure is logged by the caller and otherwise ignored.
+    pub fn show_running_balloon(&self, hotkeys: &HotkeyBindings) -> Result<()> {
+        let title = "jumpkey is running";
+        let body = format!(
+            "Pick element: {}\nPick window: {}\nRight-click the tray icon for settings.",
+            hotkeys.pick_element, hotkeys.pick_window,
+        );
+        show_balloon(
+            windows::Win32::Foundation::HWND(self.tray.window_handle() as _),
+            title,
+            &body,
+        )
+    }
+
     /// Drain the tray menu channel and translate events into
     /// [`TrayCommand`]s. Should be called every iteration of the message
     /// loop (after `DispatchMessageW`), exactly like
@@ -181,6 +200,57 @@ impl Tray {
         }
         out
     }
+}
+
+/// Ask the shell to show a balloon on the icon owned by `hwnd`.
+///
+/// `tray-icon` exposes its icon's window but not the `uID` it registered
+/// with (`Shell_NotifyIconW` needs both). It hands those ids out from a
+/// counter starting at 1 that other things draw on too (on the dev
+/// machine jumpkey's only icon got 2). Rather than guess, try a few:
+/// `NIM_MODIFY` only succeeds for an icon that exists, and the window is
+/// unique to our icon, so the first id the shell accepts is ours.
+fn show_balloon(hwnd: windows::Win32::Foundation::HWND, title: &str, body: &str) -> Result<()> {
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
+    };
+
+    const MAX_PROBED_ID: u32 = 16;
+
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    copy_truncated(&mut data.szInfoTitle, title);
+    copy_truncated(&mut data.szInfo, body);
+
+    for id in 1..=MAX_PROBED_ID {
+        data.uID = id;
+        // SAFETY: `data` is a fully initialised NOTIFYICONDATAW that
+        // outlives the call; the shell copies what it needs.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            tracing::debug!(uid = id, "tray balloon shown");
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Shell_NotifyIconW(NIM_MODIFY) found no tray icon with ids 1..={MAX_PROBED_ID}")
+}
+
+/// Copy `text` into a fixed UTF-16 buffer, truncating so the trailing NUL
+/// always fits.
+fn copy_truncated(dst: &mut [u16], text: &str) {
+    let Some(max) = dst.len().checked_sub(1) else {
+        return;
+    };
+    let mut n = 0;
+    for unit in text.encode_utf16().take(max) {
+        dst[n] = unit;
+        n += 1;
+    }
+    dst[n] = 0;
 }
 
 /// Build a polished tray icon procedurally. Rendered at 4× the target
@@ -450,4 +520,20 @@ fn inside_rounded_rect(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32, r: i3
     let dx = x - cx;
     let dy = y - cy;
     dx * dx + dy * dy <= r * r
+}
+
+#[cfg(test)]
+mod balloon_tests {
+    use super::copy_truncated;
+
+    #[test]
+    fn copy_truncated_fits_and_terminates() {
+        let mut buf = [0xFFFFu16; 4];
+        copy_truncated(&mut buf, "ab");
+        assert_eq!(buf[..3], [b'a' as u16, b'b' as u16, 0]);
+
+        let mut buf = [0xFFFFu16; 4];
+        copy_truncated(&mut buf, "abcdef");
+        assert_eq!(buf, [b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+    }
 }
