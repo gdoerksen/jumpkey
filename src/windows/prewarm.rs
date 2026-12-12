@@ -1,18 +1,17 @@
 //! Background pre-warming of the per-HWND UIA element cache.
 //!
 //! Phase 4 of the snappy-perf plan. The idea was that the synchronous
-//! hotkey path ([`crate::Backend::enumerate_foreground`]) becomes a
-//! cache lookup whenever this module has walked the foreground window
-//! first. **It can't today:** cached elements carry IDs that only this
-//! worker's backend can act on, so the hotkey path rejects entries
-//! from another ID generation ([`crate::cache::Generation`], issue #22)
-//! and walks again. Making these walks reusable needs a shared UIA
-//! cache (roadmap step 6). The pieces:
+//! hotkey path becomes a cache lookup whenever this module has walked
+//! the foreground window first. **It doesn't yet:** the hotkey path
+//! only uses its own entries ([`crate::cache::Origin`]) and walks again
+//! over this worker's. Since step 6 every entry owns the UIA elements
+//! it refers to, so serving them is safe (issue #22 can't recur);
+//! deciding when they are fresh enough is roadmap step 8. The pieces:
 //!
 //! 1. A dedicated MTA worker thread that owns its own
 //!    [`crate::windows::WindowsBackend`] (separate `UIAutomation`
-//!    client, separate `self.elements` registry) and shares only the
-//!    `Arc<Mutex<CacheManager>>` with the hotkey-driven backend.
+//!    client) and shares only the [`SharedCache`] with the
+//!    hotkey-driven backend.
 //! 2. A `SetWinEventHook` for `EVENT_SYSTEM_FOREGROUND` that forwards
 //!    the new HWND to the worker over a bounded channel. "Bounded"
 //!    matters — when the user is alt-tabbing rapidly we want to drop
@@ -47,8 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
-use crate::cache::CacheManager;
-use crate::windows::{hwnd_to_key, WindowsBackend};
+use crate::windows::{hwnd_to_key, SharedCache, WindowsBackend};
 
 /// Channel buffer size for the foreground-HWND queue. Bounded at 1 so
 /// fast alt-tab spam collapses to "just walk the latest window" — older
@@ -82,7 +80,7 @@ static HOOKS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
 /// thread only while that thread pumps messages, and no code holds
 /// this lock across a message pump (every user takes and drops it in
 /// one statement). The worker holds it only for an insert.
-static CACHE: OnceLock<Arc<Mutex<CacheManager>>> = OnceLock::new();
+static CACHE: OnceLock<SharedCache> = OnceLock::new();
 
 /// Owner of the pre-warm worker thread. The `Drop` impl unhooks the
 /// WinEvent subscriptions and closes the channel so the worker exits
@@ -103,10 +101,7 @@ impl Prewarmer {
     /// thread so its `UIAutomation` client (and its `CoInitializeEx`
     /// MTA registration) live on the worker thread, where every
     /// subsequent UIA call from this instance will run.
-    pub fn start(
-        cache: Arc<Mutex<CacheManager>>,
-        max_elements_global: usize,
-    ) -> anyhow::Result<Self> {
+    pub fn start(cache: SharedCache, max_elements_global: usize) -> anyhow::Result<Self> {
         // Idempotent: a second `start` call would overwrite the
         // global sender and orphan the previous worker. We forbid
         // that explicitly so misuse fails loudly instead of leaking
@@ -122,10 +117,9 @@ impl Prewarmer {
         HOOKS.get_or_init(|| Mutex::new(Vec::new()));
         let _ = CACHE.set(Arc::clone(&cache));
 
-        // Worker thread. Owns its own backend; never touches the
-        // main backend's `self.elements`. Errors are logged and the
-        // loop continues — one flaky window must not kill pre-warming
-        // for everyone else.
+        // Worker thread. Owns its own backend and UIA client. Errors
+        // are logged and the loop continues — one flaky window must not
+        // kill pre-warming for everyone else.
         thread::Builder::new()
             .name("jumpkey-prewarm".into())
             .spawn(move || worker_loop(cache, max_elements_global, rx))
@@ -200,7 +194,7 @@ impl Drop for Prewarmer {
 /// effect. Exits when every `SyncSender` clone has been dropped — i.e.
 /// when [`Prewarmer`] (and any held copies) go out of scope.
 fn worker_loop(
-    cache: Arc<Mutex<CacheManager>>,
+    cache: SharedCache,
     max_elements_global: usize,
     rx: std::sync::mpsc::Receiver<isize>,
 ) {
@@ -277,10 +271,12 @@ unsafe extern "system" fn win_event_proc(
         // Any top-level window counts (multi-window scopes cache
         // background windows too), and invalidating is cheap enough
         // that it needs no debounce or foreground filter. No re-walk:
-        // this worker's entries aren't usable by the hotkey path until
-        // the cache shares UIA elements (roadmap step 6).
+        // the hotkey path doesn't use this worker's entries yet
+        // (roadmap step 8). The entry's UIA elements are released
+        // after the cache lock is, so their release can't re-enter
+        // this hook while it holds the lock.
         if let Some(cache) = CACHE.get() {
-            cache.lock().invalidate(hwnd_to_key(hwnd));
+            crate::cache::with_cache(cache, |c| c.invalidate(hwnd_to_key(hwnd)));
         }
         return;
     }
@@ -295,7 +291,7 @@ unsafe extern "system" fn win_event_proc(
 /// scrolled it, #21). No-op before [`Prewarmer::start`].
 pub fn invalidate(hwnd: HWND) {
     if let Some(cache) = CACHE.get() {
-        cache.lock().invalidate(hwnd_to_key(hwnd));
+        crate::cache::with_cache(cache, |c| c.invalidate(hwnd_to_key(hwnd)));
     }
 }
 

@@ -1,4 +1,4 @@
-//! Time-bounded cache of accessibility-tree enumeration results.
+//! Time-bounded cache of search results, per window.
 //!
 //! UIA tree walks are by far the most expensive thing jumpkey does on a
 //! single hotkey press — for content-rich pages (Gmail, GitHub, large
@@ -7,26 +7,39 @@
 //! immediately tries again — a common "I missed the right hint" flow —
 //! recomputing the entire tree is pure waste.
 //!
-//! [`CacheManager`] memoises [`crate::Element`] vectors keyed by an
-//! opaque `WindowKey` (the platform backend converts its native handle
-//! into a `u64` so this module stays cross-platform). Entries expire
-//! either by **age** (`cache_ttl_ms`) or by an **explicit invalidation
-//! signal** the backend posts when it knows the underlying window
-//! changed (resized, scrolled, lost focus, …).
+//! [`CacheManager`] keeps one value per window, keyed by an opaque
+//! [`WindowKey`] (the platform backend turns its native handle into a
+//! `u64` so this module stays cross-platform). The value is whatever the
+//! backend needs to build a [`crate::app::Snapshot`] again: on Windows,
+//! the elements *and* the UIA handles they refer to. Because an entry
+//! owns its handles, a cached element can never name another window's
+//! control (issue #22); before step 6 entries held only element ids
+//! into a table the backend replaced on every walk.
+//!
+//! Entries expire either by **age** (`cache_ttl_ms`) or by an **explicit
+//! invalidation signal** the backend posts when it knows the underlying
+//! window changed (resized, scrolled, lost focus, …). Every entry records
+//! its [`Origin`]: the hotkey path only uses its own entries, as it
+//! always has (serving the pre-warm worker's entries is roadmap step 8).
 //!
 //! The cache is intentionally simple — just a `HashMap` plus a `Clock`
 //! abstraction so unit tests don't need to call `Instant::now`. We
-//! never spawn a sweeper thread; stale entries get evicted when the
-//! same key is asked for again or when [`CacheManager::sweep`] is
-//! called manually (the backend may do this on focus change to keep
-//! the map from accumulating long-dead HWNDs).
+//! never spawn a sweeper thread; expired entries are evicted when their
+//! key is asked for, on every insert (so they stop holding handles), or
+//! by [`CacheManager::sweep`].
+//!
+//! Evicted values are not dropped inside the cache: they wait in
+//! [`CacheManager::take_evicted`] so callers can drop them **after**
+//! releasing the lock ([`with_cache`], [`get_or_walk`]). Dropping a
+//! value releases backend handles (COM objects on Windows), and the
+//! window-moved hook takes the same lock on the main thread; releasing
+//! handles while holding it could re-enter the hook and deadlock.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::Element;
+use parking_lot::Mutex;
 
 /// Opaque per-window cache key. The Windows backend stuffs `HWND` into
 /// a `u64`; future platforms (X11 `Window`, Wayland surface ID, AT-SPI
@@ -34,39 +47,37 @@ use crate::Element;
 /// module free of `cfg`-gated platform types.
 pub type WindowKey = u64;
 
-/// Identifies one generation of element IDs: the ID table a backend
-/// had when it minted a cache entry's [`crate::ElementId`]s.
-///
-/// IDs are only meaningful to the backend (and the table) that created
-/// them. Two backends share this cache (the hotkey path and the
-/// cache-warming thread), and a backend can reset its table, after
-/// which old ID numbers are reused for different elements. A backend
-/// takes a fresh `Generation` whenever it starts a new ID table and
-/// stores it with every entry it inserts; [`CacheManager::lookup`] only
-/// returns entries from the caller's current generation. Generations
-/// are unique across the whole process, so one comparison covers both
-/// "another backend made this" and "made before my last reset".
+/// Who made a cache entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Generation(u64);
+pub enum Origin {
+    /// A search for a pick (the hotkey path).
+    Hotkey,
+    /// The cache-warming worker, ahead of a pick.
+    Prewarm,
+}
 
-impl Generation {
-    /// A generation no other caller has ever received.
-    pub fn next() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+/// A value the cache can hold.
+pub trait Cacheable: Clone {
+    /// True when the search found nothing. Empty results are never
+    /// cached: they're usually a page Chromium hadn't built yet (#53),
+    /// and caching one would serve "nothing" again on the next press.
+    fn is_empty(&self) -> bool;
+}
+
+impl<T> Cacheable for Arc<[T]> {
+    fn is_empty(&self) -> bool {
+        self.as_ref().is_empty()
     }
 }
 
 /// Result of [`CacheManager::lookup`].
 #[derive(Debug)]
-pub enum Lookup {
-    /// A fresh entry from the caller's generation; its IDs are valid
-    /// for the caller.
-    Hit(Arc<[Element]>),
-    /// A fresh entry exists, but its IDs belong to another generation
-    /// (another backend, or before the caller reset its ID table).
-    /// The caller must search again; the entry is left in place.
-    OtherGeneration,
+pub enum Lookup<V> {
+    /// A fresh entry with the asked-for origin.
+    Hit(V),
+    /// A fresh entry exists, but another origin made it. The caller
+    /// searches again; the entry is left in place.
+    OtherOrigin,
     /// No usable entry: none cached, expired, or caching disabled.
     Miss,
 }
@@ -74,7 +85,7 @@ pub enum Lookup {
 /// Pluggable monotonic clock so unit tests don't have to sleep.
 ///
 /// The default impl is [`SystemClock`] which delegates to
-/// [`Instant::now`]. Tests inject [`MockClock`] instead.
+/// [`Instant::now`]. Tests inject a mock clock instead.
 pub trait Clock: Send + Sync + 'static {
     /// Return the current "now" tick. Only the *delta* between two
     /// calls matters; absolute values are not exposed.
@@ -92,60 +103,71 @@ impl Clock for SystemClock {
     }
 }
 
-/// Single cache entry: the enumerated elements plus when they were
-/// captured. Held by-value inside the `HashMap` — we hand callers a
-/// refcount-bumped `Arc<[Element]>` rather than allocating + copying
-/// the vector on every hit. With Phase 4 of the perf plan the same
-/// slice is shared between the synchronous hotkey path and the
-/// pre-warm worker; using `Arc` means neither side has to clone the
-/// payload to pass it across the (`parking_lot::Mutex`-guarded) cache.
+/// Single cache entry: the value plus when and by whom it was made.
 #[derive(Debug, Clone)]
-pub struct CacheEntry {
-    /// Enumerated elements as a shared, immutable slice. `Arc::clone`
-    /// is a single atomic increment — independent of element count —
-    /// which matters for browser windows where the slice can hold
-    /// thousands of entries.
-    pub elements: Arc<[Element]>,
+pub struct CacheEntry<V> {
+    /// The cached search result. Cloning it should be cheap (`Arc`s).
+    pub value: V,
     /// When this entry was inserted, used to compute age against the
     /// configured TTL.
     pub captured_at: Instant,
-    /// The ID generation the elements' IDs belong to.
-    pub generation: Generation,
+    /// Who made the entry.
+    pub origin: Origin,
 }
 
 /// In-memory cache of [`CacheEntry`]s keyed by [`WindowKey`].
 ///
-/// Not thread-safe by design: the [`crate::Backend`] trait is `&mut
-/// self` so the backend (and therefore its cache) only exists on one
-/// thread at a time. Adding a `Mutex` here would just be tax with no
-/// benefit.
-pub struct CacheManager<C: Clock = SystemClock> {
-    entries: HashMap<WindowKey, CacheEntry>,
+/// Not thread-safe by itself: the hotkey path and the pre-warm worker
+/// share one behind a `parking_lot::Mutex` (see [`get_or_walk`]).
+pub struct CacheManager<V, C: Clock = SystemClock> {
+    entries: HashMap<WindowKey, CacheEntry<V>>,
     ttl: Duration,
-    /// `false` disables the cache entirely — every `get` returns
-    /// `None` and `insert` is a no-op. Lets users toggle caching from
-    /// Settings without restarting.
+    /// `false` disables the cache entirely — every lookup misses and
+    /// `insert` is a no-op. Lets users toggle caching from Settings
+    /// without restarting.
     enabled: bool,
     clock: C,
+    /// Values removed from `entries`, waiting to be dropped outside the
+    /// lock (see the module docs).
+    evicted: Vec<V>,
 }
 
-impl CacheManager<SystemClock> {
+impl<V: Cacheable> CacheManager<V, SystemClock> {
     /// Build a cache that uses the real [`Instant::now`] clock.
     pub fn new(ttl_ms: u64, enabled: bool) -> Self {
         Self::with_clock(ttl_ms, enabled, SystemClock)
     }
 }
 
-impl<C: Clock> CacheManager<C> {
+impl<V: Cacheable, C: Clock> CacheManager<V, C> {
     /// Construct a cache with an explicit clock implementation. Tests
-    /// pass [`MockClock`]; production calls [`Self::new`].
+    /// pass a mock clock; production calls [`Self::new`].
     pub fn with_clock(ttl_ms: u64, enabled: bool, clock: C) -> Self {
         Self {
             entries: HashMap::new(),
             ttl: Duration::from_millis(ttl_ms),
             enabled,
             clock,
+            evicted: Vec::new(),
         }
+    }
+
+    /// Remove `key`'s entry, keeping its value for [`Self::take_evicted`].
+    fn evict(&mut self, key: WindowKey) -> bool {
+        match self.entries.remove(&key) {
+            Some(entry) => {
+                self.evicted.push(entry.value);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Values removed since the last call, for the caller to drop once
+    /// it has released the lock. [`with_cache`] and [`get_or_walk`] do
+    /// this for you.
+    pub fn take_evicted(&mut self) -> Vec<V> {
+        std::mem::take(&mut self.evicted)
     }
 
     /// Update runtime knobs without losing existing entries (the
@@ -154,34 +176,37 @@ impl<C: Clock> CacheManager<C> {
         self.ttl = Duration::from_millis(ttl_ms);
         self.enabled = enabled;
         if !enabled {
-            self.entries.clear();
+            self.clear();
         }
     }
 
-    /// Look up `key` for a caller whose current ID generation is
-    /// `generation`. Returns [`Lookup::Hit`] only for an entry younger
-    /// than `ttl_ms` *and* from that generation, so the caller can use
-    /// its IDs directly. Stale entries are removed in passing. A hit's
-    /// `Arc` is a refcount bump: no allocation, no element copies.
-    pub fn lookup(&mut self, key: WindowKey, generation: Generation) -> Lookup {
+    fn is_fresh(&self, entry: &CacheEntry<V>, now: Instant) -> bool {
+        now.duration_since(entry.captured_at) <= self.ttl
+    }
+
+    /// Look up `key` for a caller that only accepts entries made by
+    /// `origin`. Returns [`Lookup::Hit`] only for an entry younger than
+    /// `ttl_ms` *and* from that origin. Expired entries are removed in
+    /// passing. A hit is a clone of the value (refcount bumps).
+    pub fn lookup(&mut self, key: WindowKey, origin: Origin) -> Lookup<V> {
         if !self.enabled {
             return Lookup::Miss;
         }
         let now = self.clock.now();
         match self.entries.get(&key) {
-            Some(entry) if now.duration_since(entry.captured_at) <= self.ttl => {
+            Some(entry) if self.is_fresh(entry, now) => {
                 let age_ms = now.duration_since(entry.captured_at).as_millis() as u64;
-                if entry.generation == generation {
+                if entry.origin == origin {
                     tracing::debug!(key, age_ms, "cache hit");
-                    Lookup::Hit(Arc::clone(&entry.elements))
+                    Lookup::Hit(entry.value.clone())
                 } else {
-                    tracing::debug!(key, age_ms, "cache entry from another ID generation");
-                    Lookup::OtherGeneration
+                    tracing::debug!(key, age_ms, other = ?entry.origin, "cache entry from another origin");
+                    Lookup::OtherOrigin
                 }
             }
             Some(_) => {
                 tracing::debug!(key, "cache entry expired");
-                self.entries.remove(&key);
+                self.evict(key);
                 Lookup::Miss
             }
             None => Lookup::Miss,
@@ -189,47 +214,45 @@ impl<C: Clock> CacheManager<C> {
     }
 
     /// True when `key` has an entry younger than `ttl_ms`, from any
-    /// generation. The cache-warming thread uses this to skip windows
-    /// that are already cached, so it doesn't replace the hotkey
-    /// path's own (usable) entry with one the hotkey path can't use.
-    /// Stale entries are removed in passing.
+    /// origin. The cache-warming worker uses this to skip windows that
+    /// are already cached, so it doesn't replace the hotkey path's own
+    /// (usable) entry with one the hotkey path won't use. Expired
+    /// entries are removed in passing.
     pub fn has_fresh(&mut self, key: WindowKey) -> bool {
         if !self.enabled {
             return false;
         }
         let now = self.clock.now();
         match self.entries.get(&key) {
-            Some(entry) if now.duration_since(entry.captured_at) <= self.ttl => true,
+            Some(entry) if self.is_fresh(entry, now) => true,
             Some(_) => {
-                self.entries.remove(&key);
+                self.evict(key);
                 false
             }
             None => false,
         }
     }
 
-    /// Insert a fresh enumeration. Replaces any existing entry for
-    /// the same key. No-op when caching is disabled — the backend
-    /// always calls `insert` after a successful walk so it doesn't
-    /// have to branch on `enabled` at every call site.
-    ///
-    /// The slice is moved (not cloned) into the entry; the same
-    /// `Arc` is then handed back from every subsequent
-    /// [`Self::lookup`] until the entry expires. `generation` must be
-    /// the inserting backend's current ID generation.
-    pub fn insert(&mut self, key: WindowKey, elements: Arc<[Element]>, generation: Generation) {
-        if !self.enabled {
+    /// Store a fresh search result made by `origin`, replacing any entry
+    /// for the same key. Does nothing when caching is disabled or the
+    /// value is empty (see [`Cacheable::is_empty`]), so callers can
+    /// always insert after a search. Expired entries are swept first,
+    /// so the map never keeps handles alive past their TTL for long.
+    pub fn insert(&mut self, key: WindowKey, value: V, origin: Origin) {
+        if !self.enabled || value.is_empty() {
             return;
         }
+        self.sweep();
         let captured_at = self.clock.now();
-        self.entries.insert(
+        let replaced = self.entries.insert(
             key,
             CacheEntry {
-                elements,
+                value,
                 captured_at,
-                generation,
+                origin,
             },
         );
+        self.evicted.extend(replaced.map(|e| e.value));
     }
 
     /// Drop the entry for `key`. Used when the backend has positive
@@ -237,29 +260,33 @@ impl<C: Clock> CacheManager<C> {
     /// happened, focus left and came back). Idempotent — invalidating
     /// a key that isn't cached is fine.
     pub fn invalidate(&mut self, key: WindowKey) {
-        if self.entries.remove(&key).is_some() {
+        if self.evict(key) {
             tracing::debug!(key, "cache invalidated");
         }
     }
 
-    /// Drop every entry. Cheap — just `HashMap::clear`. Called by
-    /// the backend on focus change so we don't accumulate entries
-    /// for HWNDs the user may never visit again.
+    /// Remove every entry.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.evicted
+            .extend(self.entries.drain().map(|(_, entry)| entry.value));
     }
 
-    /// Drop all entries older than `ttl_ms`. Optional housekeeping —
-    /// `get` already evicts stale entries lazily, but calling
-    /// `sweep` on focus change keeps the map small.
+    /// Remove all entries older than `ttl_ms`.
     pub fn sweep(&mut self) {
         let now = self.clock.now();
         let ttl = self.ttl;
-        self.entries
-            .retain(|_, entry| now.duration_since(entry.captured_at) <= ttl);
+        let expired: Vec<WindowKey> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| now.duration_since(entry.captured_at) > ttl)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            self.evict(key);
+        }
     }
 
-    /// Number of entries currently held (incl. stale ones not yet
+    /// Number of entries currently held (incl. expired ones not yet
     /// evicted). Exposed for diagnostics / tests.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -276,48 +303,110 @@ impl<C: Clock> CacheManager<C> {
     }
 }
 
+/// How [`get_or_walk`] got its value. [`Self::as_str`] is telemetry's
+/// `cache` value on the `enumerate` span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheUse {
+    /// Served from a fresh entry of the caller's origin.
+    Hit,
+    /// Searched: no usable entry.
+    Miss,
+    /// Searched: a fresh entry existed, but another origin made it.
+    Rejected,
+}
+
+impl CacheUse {
+    /// Telemetry's spelling: `hit`, `miss`, `hit_rejected`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Miss => "miss",
+            Self::Rejected => "hit_rejected",
+        }
+    }
+}
+
+/// Run `f` on the locked cache, then drop whatever it evicted after the
+/// lock is released (see the module docs). Use this for every access
+/// outside [`get_or_walk`].
+pub fn with_cache<V, C, R>(
+    cache: &Mutex<CacheManager<V, C>>,
+    f: impl FnOnce(&mut CacheManager<V, C>) -> R,
+) -> R
+where
+    V: Cacheable,
+    C: Clock,
+{
+    let (result, evicted) = {
+        let mut guard = cache.lock();
+        let result = f(&mut guard);
+        (result, guard.take_evicted())
+    };
+    drop(evicted);
+    result
+}
+
+/// The cached value for `key` if `origin` made a fresh one, else the
+/// result of `walk`, stored under `origin` (unless empty). The lock is
+/// not held while `walk` runs, so the other user of the cache (the
+/// pre-warm worker, or the hotkey path) is never blocked behind a walk.
+pub fn get_or_walk<V, C, E>(
+    cache: &Mutex<CacheManager<V, C>>,
+    key: WindowKey,
+    origin: Origin,
+    walk: impl FnOnce() -> Result<V, E>,
+) -> Result<(V, CacheUse), E>
+where
+    V: Cacheable,
+    C: Clock,
+{
+    let used = match with_cache(cache, |c| c.lookup(key, origin)) {
+        Lookup::Hit(value) => return Ok((value, CacheUse::Hit)),
+        Lookup::OtherOrigin => CacheUse::Rejected,
+        Lookup::Miss => CacheUse::Miss,
+    };
+    let value = walk()?;
+    with_cache(cache, |c| c.insert(key, value.clone(), origin));
+    Ok((value, used))
+}
+
 #[cfg(test)]
 pub(crate) mod test_clock {
     //! Mockable clock for deterministic cache TTL tests. Public to the
-    //! crate (not the world) so the integration tests in this module
-    //! and any later ones can drive time without sleeping.
+    //! crate (not the world) so other modules' tests can drive time
+    //! without sleeping.
 
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::Clock;
 
+    /// A clock that only moves when told to. Clones share the same time,
+    /// so a test can keep one and hand the other to a cache.
+    #[derive(Clone)]
     pub struct MockClock {
-        // Cell so `now(&self)` can mutate without `&mut`.
-        // We anchor against a real Instant snapshot so
-        // `duration_since` semantics match production.
         anchor: Instant,
-        offset: Cell<Duration>,
+        offset_ns: Arc<AtomicU64>,
     }
 
     impl MockClock {
         pub fn new() -> Self {
             Self {
                 anchor: Instant::now(),
-                offset: Cell::new(Duration::ZERO),
+                offset_ns: Arc::new(AtomicU64::new(0)),
             }
         }
 
         pub fn advance(&self, by: Duration) {
-            self.offset.set(self.offset.get() + by);
+            self.offset_ns
+                .fetch_add(by.as_nanos() as u64, Ordering::Relaxed);
         }
     }
 
-    // SAFETY: MockClock holds only Send+Sync data (Instant, Cell<Duration>)
-    // but Cell is !Sync. The cache is single-threaded by construction so
-    // we hand-implement Send/Sync to satisfy the trait bound. Production
-    // code never touches MockClock.
-    unsafe impl Send for MockClock {}
-    unsafe impl Sync for MockClock {}
-
     impl Clock for MockClock {
         fn now(&self) -> Instant {
-            self.anchor + self.offset.get()
+            self.anchor + Duration::from_nanos(self.offset_ns.load(Ordering::Relaxed))
         }
     }
 }
@@ -326,50 +415,31 @@ pub(crate) mod test_clock {
 mod tests {
     use super::test_clock::MockClock;
     use super::*;
-    use crate::{Bounds, ElementId, Role};
 
-    fn fake_element(id: u64) -> Element {
-        Element {
-            id: ElementId(id),
-            role: Role::Button,
-            name: Some(format!("el {id}")),
-            bounds: Bounds {
-                x: 0,
-                y: 0,
-                width: 10,
-                height: 10,
-            },
-        }
+    type Value = Arc<[u32]>;
+
+    fn v(items: &[u32]) -> Value {
+        Arc::from(items)
     }
 
-    fn cache(ttl_ms: u64) -> CacheManager<MockClock> {
+    fn cache(ttl_ms: u64) -> CacheManager<Value, MockClock> {
         CacheManager::with_clock(ttl_ms, true, MockClock::new())
     }
 
-    thread_local! {
-        /// The generation the single-generation tests insert and look
-        /// up with.
-        static GEN: Generation = Generation::next();
+    /// Hotkey-origin helpers so the TTL tests read simply.
+    trait HotkeyOnly {
+        fn put(&mut self, key: WindowKey, value: Value);
+        fn get(&mut self, key: WindowKey) -> Option<Value>;
     }
 
-    fn generation() -> Generation {
-        GEN.with(|g| *g)
-    }
-
-    /// Single-generation helpers so the TTL tests read as before.
-    trait SameGeneration {
-        fn put(&mut self, key: WindowKey, elements: Arc<[Element]>);
-        fn get(&mut self, key: WindowKey) -> Option<Arc<[Element]>>;
-    }
-
-    impl SameGeneration for CacheManager<MockClock> {
-        fn put(&mut self, key: WindowKey, elements: Arc<[Element]>) {
-            self.insert(key, elements, generation());
+    impl HotkeyOnly for CacheManager<Value, MockClock> {
+        fn put(&mut self, key: WindowKey, value: Value) {
+            self.insert(key, value, Origin::Hotkey);
         }
-        fn get(&mut self, key: WindowKey) -> Option<Arc<[Element]>> {
-            match self.lookup(key, generation()) {
+        fn get(&mut self, key: WindowKey) -> Option<Value> {
+            match self.lookup(key, Origin::Hotkey) {
                 Lookup::Hit(e) => Some(e),
-                Lookup::OtherGeneration => panic!("unexpected other generation"),
+                Lookup::OtherOrigin => panic!("unexpected other origin"),
                 Lookup::Miss => None,
             }
         }
@@ -381,22 +451,17 @@ mod tests {
         assert!(c.get(42).is_none());
     }
 
-    fn arc_of(elements: Vec<Element>) -> Arc<[Element]> {
-        Arc::from(elements.into_boxed_slice())
-    }
-
     #[test]
     fn insert_then_get_round_trips() {
         let mut c = cache(500);
-        c.put(1, arc_of(vec![fake_element(1), fake_element(2)]));
-        let got = c.get(1).expect("fresh entry should hit");
-        assert_eq!(got.len(), 2);
+        c.put(1, v(&[1, 2]));
+        assert_eq!(c.get(1).expect("fresh entry should hit").len(), 2);
     }
 
     #[test]
     fn entry_expires_after_ttl() {
         let mut c = cache(100);
-        c.put(1, arc_of(vec![fake_element(1)]));
+        c.put(1, v(&[1]));
         c.clock.advance(Duration::from_millis(101));
         assert!(c.get(1).is_none(), "entry past TTL must miss");
     }
@@ -404,15 +469,23 @@ mod tests {
     #[test]
     fn entry_within_ttl_hits() {
         let mut c = cache(500);
-        c.put(1, arc_of(vec![fake_element(1)]));
+        c.put(1, v(&[1]));
         c.clock.advance(Duration::from_millis(499));
         assert!(c.get(1).is_some(), "entry inside TTL must hit");
     }
 
     #[test]
+    fn empty_values_are_never_cached() {
+        let mut c = cache(500);
+        c.put(1, v(&[]));
+        assert!(c.is_empty());
+        assert!(c.get(1).is_none());
+    }
+
+    #[test]
     fn invalidate_drops_entry() {
         let mut c = cache(500);
-        c.put(1, arc_of(vec![fake_element(1)]));
+        c.put(1, v(&[1]));
         c.invalidate(1);
         assert!(c.get(1).is_none());
     }
@@ -427,24 +500,26 @@ mod tests {
     #[test]
     fn clear_empties_cache() {
         let mut c = cache(500);
-        c.put(1, arc_of(vec![fake_element(1)]));
-        c.put(2, arc_of(vec![fake_element(2)]));
+        c.put(1, v(&[1]));
+        c.put(2, v(&[2]));
         c.clear();
         assert!(c.is_empty());
     }
 
     #[test]
     fn disabled_cache_misses_everything() {
-        let mut c: CacheManager<MockClock> = CacheManager::with_clock(500, false, MockClock::new());
-        c.put(1, arc_of(vec![fake_element(1)]));
+        let mut c: CacheManager<Value, MockClock> =
+            CacheManager::with_clock(500, false, MockClock::new());
+        c.put(1, v(&[1]));
         assert!(c.get(1).is_none());
         assert_eq!(c.len(), 0, "insert should be a no-op when disabled");
+        assert!(!c.has_fresh(1));
     }
 
     #[test]
     fn reconfigure_disabling_clears_entries() {
         let mut c = cache(500);
-        c.put(1, arc_of(vec![fake_element(1)]));
+        c.put(1, v(&[1]));
         c.reconfigure(500, false);
         assert!(c.is_empty());
         assert!(!c.is_enabled());
@@ -453,18 +528,37 @@ mod tests {
     #[test]
     fn sweep_evicts_stale_keeps_fresh() {
         let mut c = cache(100);
-        c.put(1, arc_of(vec![fake_element(1)]));
+        c.put(1, v(&[1]));
         c.clock.advance(Duration::from_millis(150));
-        c.put(2, arc_of(vec![fake_element(2)]));
+        c.entries.insert(
+            2,
+            CacheEntry {
+                value: v(&[2]),
+                captured_at: c.clock.now(),
+                origin: Origin::Hotkey,
+            },
+        );
         c.sweep();
         assert!(c.get(1).is_none(), "stale entry should be swept");
         assert!(c.get(2).is_some(), "fresh entry should survive sweep");
     }
 
     #[test]
+    fn insert_sweeps_expired_entries() {
+        // Expired entries hold backend handles; an insert drops them.
+        let mut c = cache(100);
+        c.put(1, v(&[1]));
+        c.put(2, v(&[2]));
+        c.clock.advance(Duration::from_millis(150));
+        c.put(3, v(&[3]));
+        assert_eq!(c.len(), 1);
+        assert!(c.get(3).is_some());
+    }
+
+    #[test]
     fn get_evicts_stale_lazily() {
         let mut c = cache(100);
-        c.put(1, arc_of(vec![fake_element(1)]));
+        c.put(1, v(&[1]));
         c.clock.advance(Duration::from_millis(150));
         let _ = c.get(1);
         assert_eq!(c.len(), 0, "stale entry should be evicted by get()");
@@ -473,7 +567,7 @@ mod tests {
     #[test]
     fn cache_hit_is_refcount_bump_not_clone() {
         let mut c = cache(500);
-        let original = arc_of(vec![fake_element(1), fake_element(2)]);
+        let original = v(&[1, 2]);
         c.put(1, Arc::clone(&original));
         let got = c.get(1).expect("fresh entry should hit");
         assert!(
@@ -483,68 +577,167 @@ mod tests {
     }
 
     #[test]
-    fn entry_from_another_generation_is_rejected() {
-        // The cache-warming thread's backend inserts with its own
-        // generation; the hotkey backend must not accept those IDs.
+    fn prewarm_entries_are_not_served_to_the_hotkey_path() {
         let mut c = cache(500);
-        let warmer = Generation::next();
-        c.insert(1, arc_of(vec![fake_element(0)]), warmer);
-        assert!(matches!(c.lookup(1, generation()), Lookup::OtherGeneration));
+        c.insert(1, v(&[1]), Origin::Prewarm);
+        assert!(matches!(c.lookup(1, Origin::Hotkey), Lookup::OtherOrigin));
         // Left in place for its owner.
-        assert!(matches!(c.lookup(1, warmer), Lookup::Hit(_)));
+        assert!(matches!(c.lookup(1, Origin::Prewarm), Lookup::Hit(_)));
     }
 
     #[test]
-    fn entry_from_before_a_reset_is_rejected() {
-        // A backend that resets its ID table reuses ID numbers for
-        // different elements, so its own older entries become invalid.
-        let mut c = cache(500);
-        let before = Generation::next();
-        c.insert(1, arc_of(vec![fake_element(0)]), before);
-        let after = Generation::next();
-        assert!(matches!(c.lookup(1, after), Lookup::OtherGeneration));
-    }
-
-    #[test]
-    fn expiry_wins_over_generation_mismatch() {
+    fn expiry_wins_over_origin_mismatch() {
         let mut c = cache(100);
-        c.insert(1, arc_of(vec![fake_element(0)]), Generation::next());
+        c.insert(1, v(&[1]), Origin::Prewarm);
         c.clock.advance(Duration::from_millis(101));
-        assert!(matches!(c.lookup(1, generation()), Lookup::Miss));
+        assert!(matches!(c.lookup(1, Origin::Hotkey), Lookup::Miss));
         assert_eq!(c.len(), 0, "expired entry should be evicted");
     }
 
     #[test]
-    fn disabled_cache_misses_any_generation() {
-        let mut c: CacheManager<MockClock> = CacheManager::with_clock(500, false, MockClock::new());
-        let g = Generation::next();
-        c.insert(1, arc_of(vec![fake_element(0)]), g);
-        assert!(matches!(c.lookup(1, g), Lookup::Miss));
-    }
-
-    #[test]
-    fn has_fresh_ignores_generation_and_respects_ttl() {
+    fn has_fresh_ignores_origin_and_respects_ttl() {
         let mut c = cache(100);
         assert!(!c.has_fresh(1));
-        c.insert(1, arc_of(vec![fake_element(0)]), Generation::next());
-        assert!(c.has_fresh(1), "any generation counts as cached");
+        c.insert(1, v(&[1]), Origin::Prewarm);
+        assert!(c.has_fresh(1), "any origin counts as cached");
         c.clock.advance(Duration::from_millis(101));
         assert!(!c.has_fresh(1));
         assert_eq!(c.len(), 0, "expired entry should be evicted");
     }
 
+    fn shared(ttl_ms: u64) -> (Mutex<CacheManager<Value, MockClock>>, MockClock) {
+        let clock = MockClock::new();
+        (
+            Mutex::new(CacheManager::with_clock(ttl_ms, true, clock.clone())),
+            clock,
+        )
+    }
+
     #[test]
-    fn generations_are_unique_across_threads() {
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                std::thread::spawn(|| (0..1000).map(|_| Generation::next()).collect::<Vec<_>>())
-            })
-            .collect();
-        let mut all = std::collections::HashSet::new();
-        for h in handles {
-            for g in h.join().unwrap() {
-                assert!(all.insert(g), "duplicate generation");
+    fn get_or_walk_walks_once_then_hits() {
+        let (c, _) = shared(500);
+        let mut walks = 0;
+        let mut walk = || -> Result<Value, ()> {
+            walks += 1;
+            Ok(v(&[7]))
+        };
+        let (_, first) = get_or_walk(&c, 1, Origin::Hotkey, &mut walk).unwrap();
+        let (value, second) = get_or_walk(&c, 1, Origin::Hotkey, &mut walk).unwrap();
+        assert_eq!((first, second), (CacheUse::Miss, CacheUse::Hit));
+        assert_eq!(&*value, &[7]);
+        assert_eq!(walks, 1);
+    }
+
+    #[test]
+    fn get_or_walk_rewalks_over_a_prewarm_entry() {
+        let (c, _) = shared(500);
+        c.lock().insert(1, v(&[1]), Origin::Prewarm);
+        let (value, used) = get_or_walk(&c, 1, Origin::Hotkey, || Ok::<_, ()>(v(&[2]))).unwrap();
+        assert_eq!(used, CacheUse::Rejected);
+        assert_eq!(&*value, &[2]);
+        // The hotkey path's own walk replaces the prewarm entry.
+        assert!(matches!(c.lock().lookup(1, Origin::Hotkey), Lookup::Hit(_)));
+    }
+
+    #[test]
+    fn get_or_walk_rewalks_after_expiry() {
+        let (c, clock) = shared(100);
+        get_or_walk(&c, 1, Origin::Hotkey, || Ok::<_, ()>(v(&[1]))).unwrap();
+        clock.advance(Duration::from_millis(101));
+        let (value, used) = get_or_walk(&c, 1, Origin::Hotkey, || Ok::<_, ()>(v(&[2]))).unwrap();
+        assert_eq!(used, CacheUse::Miss);
+        assert_eq!(&*value, &[2]);
+    }
+
+    #[test]
+    fn get_or_walk_passes_errors_through_and_caches_nothing() {
+        let (c, _) = shared(500);
+        let r = get_or_walk(&c, 1, Origin::Hotkey, || Err::<Value, _>("walk failed"));
+        assert_eq!(r.unwrap_err(), "walk failed");
+        assert!(c.lock().is_empty());
+    }
+
+    #[test]
+    fn get_or_walk_does_not_cache_an_empty_walk() {
+        let (c, _) = shared(500);
+        let (_, used) = get_or_walk(&c, 1, Origin::Hotkey, || Ok::<_, ()>(v(&[]))).unwrap();
+        assert_eq!(used, CacheUse::Miss);
+        assert!(c.lock().is_empty());
+    }
+
+    #[test]
+    fn every_removal_hands_the_value_back_for_dropping() {
+        let mut c = cache(100);
+        c.put(1, v(&[1]));
+        c.put(1, v(&[2])); // replaced
+        c.put(2, v(&[3]));
+        c.invalidate(2);
+        c.put(3, v(&[4]));
+        c.clock.advance(Duration::from_millis(101));
+        let _ = c.get(3); // expired on lookup
+        c.put(4, v(&[5])); // sweeps key 1
+        c.reconfigure(100, false); // clears key 4
+        let mut evicted: Vec<u32> = c.take_evicted().iter().map(|v| v[0]).collect();
+        evicted.sort_unstable();
+        assert_eq!(evicted, vec![1, 2, 3, 4, 5]);
+        assert!(c.take_evicted().is_empty());
+    }
+
+    /// A value whose drop takes the cache lock, like a UIA element
+    /// whose release re-enters the window-moved hook.
+    #[derive(Clone)]
+    struct LocksOnDrop {
+        cache: Arc<Mutex<CacheManager<LocksOnDrop, MockClock>>>,
+        dropped_unlocked: Arc<std::sync::atomic::AtomicUsize>,
+        live: Arc<()>,
+    }
+
+    impl Cacheable for LocksOnDrop {
+        fn is_empty(&self) -> bool {
+            false
+        }
+    }
+
+    impl Drop for LocksOnDrop {
+        fn drop(&mut self) {
+            // Only the last clone matters: that's when handles go.
+            if Arc::strong_count(&self.live) == 1 && self.cache.try_lock().is_some() {
+                self.dropped_unlocked
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         }
+    }
+
+    #[test]
+    fn evicted_values_are_dropped_outside_the_lock() {
+        let clock = MockClock::new();
+        let cache = Arc::new(Mutex::new(CacheManager::with_clock(
+            100,
+            true,
+            clock.clone(),
+        )));
+        let dropped_unlocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let value = || LocksOnDrop {
+            cache: Arc::clone(&cache),
+            dropped_unlocked: Arc::clone(&dropped_unlocked),
+            live: Arc::new(()),
+        };
+        with_cache(&cache, |c| c.insert(1, value(), Origin::Hotkey));
+        with_cache(&cache, |c| c.invalidate(1));
+        with_cache(&cache, |c| c.insert(2, value(), Origin::Hotkey));
+        clock.advance(Duration::from_millis(101));
+        get_or_walk(&cache, 3, Origin::Hotkey, || Ok::<_, ()>(value())).unwrap();
+        let count = dropped_unlocked.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(count, 2, "both evicted values dropped with the lock free");
+        // Break the cycle (entries hold the cache) so the test doesn't leak.
+        cache.lock().clear();
+        let _ = cache.lock().take_evicted();
+    }
+
+    #[test]
+    fn cache_use_spells_the_telemetry_values() {
+        assert_eq!(CacheUse::Hit.as_str(), "hit");
+        assert_eq!(CacheUse::Miss.as_str(), "miss");
+        assert_eq!(CacheUse::Rejected.as_str(), "hit_rejected");
     }
 }

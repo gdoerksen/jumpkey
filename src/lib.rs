@@ -22,7 +22,6 @@
 pub mod action;
 pub mod alphabet_presets;
 pub mod app;
-pub mod backend;
 pub mod cache;
 pub mod config;
 pub mod hint;
@@ -37,7 +36,6 @@ pub mod telemetry;
 pub mod windows;
 
 pub use action::Action;
-pub use backend::Backend;
 pub use config::Config;
 pub use hint::{ConsecutiveKeys, HintEngine, HintStrategy, DEFAULT_ALPHABET};
 pub use input::{Chord, Key, KeyEvent, KeyTracker, Mods, NamedKey};

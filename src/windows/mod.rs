@@ -1,6 +1,6 @@
 //! Windows backend for jumpkey.
 //!
-//! Implements [`crate::Backend`] against the Windows UI Automation API via
+//! Implements [`crate::app::ElementSource`] against the Windows UI Automation API via
 //! the `uiautomation` crate, plus the global hotkey ([`hotkey`]) and
 //! transparent overlay ([`overlay`]) building blocks the binary needs.
 //!
@@ -62,11 +62,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, SetCursorPos, SMTO_ABORTIFHUNG, WM_GETOBJECT,
 };
 
-use crate::cache::{CacheManager, Generation, Lookup, WindowKey};
+use crate::app::{
+    number_slots, ActionPath, Chosen, ElementSource, Outcome, PickContext, PreCheck, SearchRequest,
+    SlotTable, Snapshot, WindowRef,
+};
+use crate::cache::{get_or_walk, with_cache, CacheManager, CacheUse, Cacheable, Origin, WindowKey};
 use crate::config::ScopeMode;
-use crate::layout_order::HintOrder;
 use crate::{tel_current, tel_record, tel_record_current, tel_span};
-use crate::{Action, Backend, Bounds, Element, ElementId, Role};
+use crate::{Action, Bounds, Element, ElementId, Role};
 
 /// `dwExtraInfo` on every input event jumpkey synthesizes (`SendInput`).
 /// jumpkey's low-level hooks ignore events carrying it and treat every
@@ -163,7 +166,7 @@ const MSAA_ROLE_BUTTON_DROPDOWN: i32 = 0x38;
 const MSAA_ROLE_BUTTON_MENU: i32 = 0x39;
 
 /// Bookkeeping for one [`walk_window`] invocation. Surfaced via
-/// the debug log at the end of `enumerate_foreground` so we can tell —
+/// the debug log at the end of each walk so we can tell —
 /// after the fact — whether the picker stopped because it ran out of
 /// elements, hit the depth cap, or simply found everything the tree
 /// exposes. Crucial when triaging "jumpkey didn't see X" reports on a
@@ -249,13 +252,12 @@ fn recently_empty(
 
 /// One element captured by [`walk_window`] before any backend-side
 /// bookkeeping runs. Holds everything the public `Element` needs,
-/// plus the live `UIElement` so the foreground backend can register
-/// it for [`Backend::perform`] later.
+/// plus the live `UIElement`, which becomes the element's slot in its
+/// snapshot's handle table so [`ElementSource::perform`] can reach it.
 ///
 /// IDs aren't assigned at walk time: parallel pid-group walks (Phase
-/// 5) emit records on multiple threads, and we need a consistent
-/// monotonic counter across the merged result. The merge step that
-/// runs back on the main thread takes care of numbering.
+/// 5) emit records on multiple threads, and the merged result is
+/// numbered once, as slots of one snapshot ([`number_slots`]).
 pub(crate) struct WalkRecord {
     pub role: Role,
     pub name: Option<String>,
@@ -274,37 +276,129 @@ pub(crate) struct WalkRecord {
 /// the rayon worker that constructs it and the main thread that later
 /// invokes patterns on it — has CoInitialized as MTA via
 /// `UIAutomation::new()`. Both paths satisfy that: the per-pid worker
-/// in `enumerate_windows_filtered` builds its own `UIAutomation` (which
+/// in `search_windows_filtered` builds its own `UIAutomation` (which
 /// registers MTA on the worker thread), and the main thread does the
 /// same when [`WindowsBackend::with_shared_cache`] runs at startup.
 struct SendWalkRecord(WalkRecord);
 // SAFETY: see type-level comment above.
 unsafe impl Send for SendWalkRecord {}
 
-/// UI Automation-backed implementation of [`Backend`] for Windows.
+/// The UIA elements behind one snapshot, indexed by slot (an element's
+/// [`ElementId`]). Shared by the snapshot, the cache entry it came from
+/// and the element chosen from it, so a cached element always reaches
+/// the control it was found as (issue #22).
+pub struct UiaElements(Vec<UIElement>);
+
+// SAFETY: as for `SendWalkRecord`: every thread that touches these
+// elements (the walking thread, the rayon workers, the pre-warm worker
+// and the main thread that performs actions) has joined the MTA through
+// `UIAutomation::new()`, so the interfaces may be used from any of them.
+unsafe impl Send for UiaElements {}
+// SAFETY: see `Send`; the elements are only read through `&self`.
+unsafe impl Sync for UiaElements {}
+
+impl UiaElements {
+    /// The element in `slot`, if there is one.
+    fn get(&self, slot: usize) -> Option<&UIElement> {
+        self.0.get(slot)
+    }
+}
+
+impl SlotTable for UiaElements {
+    fn slots(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// The handle table of a Windows snapshot.
+pub type UiaHandle = Arc<UiaElements>;
+
+/// The cache the hotkey path and the pre-warm worker share.
+pub type SharedCache = Arc<Mutex<CacheManager<WindowWalk>>>;
+
+/// One window's search result, as the cache stores it: the elements,
+/// numbered as slots, and the UIA elements they refer to. Cloning is two
+/// refcount bumps.
+#[derive(Clone)]
+pub struct WindowWalk {
+    elements: Arc<[Element]>,
+    handles: UiaHandle,
+}
+
+impl Cacheable for WindowWalk {
+    fn is_empty(&self) -> bool {
+        self.elements.is_empty()
+    }
+}
+
+impl WindowWalk {
+    /// Number a walk's records into slots.
+    fn from_records(records: Vec<WalkRecord>) -> Self {
+        let _span = tel_span!("register", n = records.len() as u64).entered();
+        let (elements, handles) = number_slots(records.into_iter().map(record_pair));
+        Self {
+            elements: elements.into(),
+            handles: Arc::new(UiaElements(handles)),
+        }
+    }
+
+    /// Number of elements.
+    fn len(&self) -> usize {
+        self.elements.len()
+    }
+
+    /// Every element with its UIA element, in walk order (for merging
+    /// several windows into one snapshot).
+    fn pairs(&self) -> impl Iterator<Item = (Element, UIElement)> + '_ {
+        self.elements.iter().filter_map(|e| {
+            let handle = self.handles.get(crate::app::snapshot::slot_of(e.id))?;
+            Some((e.clone(), handle.clone()))
+        })
+    }
+
+    /// A snapshot of this walk, sharing its handles.
+    fn into_snapshot(self, from_cache: bool) -> Snapshot<UiaHandle> {
+        Snapshot::new(self.elements.to_vec(), self.handles, from_cache)
+    }
+}
+
+/// A walk record as an (element, UIA element) pair, before numbering.
+fn record_pair(rec: WalkRecord) -> (Element, UIElement) {
+    (
+        Element {
+            id: ElementId(0),
+            role: rec.role,
+            name: rec.name,
+            bounds: rec.bounds,
+        },
+        rec.element,
+    )
+}
+
+/// A snapshot with nothing in it.
+fn empty_snapshot() -> Snapshot<UiaHandle> {
+    Snapshot::new(Vec::new(), Arc::new(UiaElements(Vec::new())), false)
+}
+
+/// Number merged (element, UIA element) pairs from several windows into
+/// one snapshot. Every element gets a slot in the new table, so no id
+/// from a window's own walk survives the merge.
+fn merged_snapshot(pairs: Vec<(Element, UIElement)>) -> Snapshot<UiaHandle> {
+    let (elements, handles) = number_slots(pairs);
+    Snapshot::new(elements, Arc::new(UiaElements(handles)), false)
+}
+
+/// UI Automation-backed [`ElementSource`] for Windows.
 pub struct WindowsBackend {
     automation: UIAutomation,
-    elements: HashMap<ElementId, UIElement>,
-    next_id: u64,
-    /// ID generation of `elements`: renewed whenever the table is
-    /// cleared and `next_id` reset, and stored with every cache entry
-    /// this backend inserts. A cache hit is only usable when its
-    /// generation matches, because cached `Element`s carry IDs that
-    /// only mean something to the table that minted them (issue #22).
-    generation: Generation,
-    /// Per-HWND enumeration cache. Backs the "press Esc, retry"
+    /// Per-HWND search cache. Backs the "press Esc, retry"
     /// flow — same window, same elements, no UIA round-trip. Disabled
     /// by setting `enable_caching = false` in `config.toml`.
     ///
-    /// Phase 4 of the perf plan introduces a pre-warm worker thread
-    /// (`crate::windows::prewarm`) that owns its own
-    /// [`WindowsBackend`] but writes into the *same* `CacheManager`
-    /// as the synchronous hotkey path. The shared `Arc<Mutex<…>>`
-    /// makes that hand-off lock-free for readers in the common case
-    /// (`parking_lot::Mutex` is uncontended ~99 % of the time) and
-    /// keeps the cache's existing API intact — callers just go
-    /// through `self.cache.lock()` instead of touching it directly.
-    cache: Arc<Mutex<CacheManager>>,
+    /// The pre-warm worker (`crate::windows::prewarm`) owns its own
+    /// [`WindowsBackend`] but writes into the *same* cache, behind a
+    /// `parking_lot::Mutex` that is uncontended almost all the time.
+    cache: SharedCache,
     /// Hard cap on elements per enumeration in non-active-window scope
     /// modes. The single-window walk caps are
     /// `MAX_ELEMENTS_DESKTOP`/`MAX_ELEMENTS_BROWSER`; this kicks in
@@ -348,7 +442,8 @@ impl WindowsBackend {
         cache_ttl_ms: u64,
         max_elements_global: usize,
     ) -> anyhow::Result<Self> {
-        let cache = Arc::new(Mutex::new(CacheManager::new(cache_ttl_ms, enable_caching)));
+        let cache: SharedCache =
+            Arc::new(Mutex::new(CacheManager::new(cache_ttl_ms, enable_caching)));
         Self::with_shared_cache(cache, max_elements_global)
     }
 
@@ -358,7 +453,7 @@ impl WindowsBackend {
     /// `UIAutomation` client (UIA is per-thread / per-apartment) but
     /// hits one populates the other's cache for free.
     pub fn with_shared_cache(
-        cache: Arc<Mutex<CacheManager>>,
+        cache: SharedCache,
         max_elements_global: usize,
     ) -> anyhow::Result<Self> {
         // PerMonitorV2 ensures `GetBoundingRectangle` returns physical
@@ -375,9 +470,6 @@ impl WindowsBackend {
             .context("building UIA desktop pre-filter condition for FindAll(Subtree, …)")?;
         Ok(Self {
             automation,
-            elements: HashMap::new(),
-            next_id: 0,
-            generation: Generation::next(),
             cache,
             max_elements_global,
             cache_request,
@@ -388,7 +480,7 @@ impl WindowsBackend {
     /// Hand out a clone of the shared cache handle so the pre-warm
     /// worker can write into the same `CacheManager` the hotkey path
     /// reads from. Cheap (atomic refcount bump on the `Arc`).
-    pub fn cache_handle(&self) -> Arc<Mutex<CacheManager>> {
+    pub fn cache_handle(&self) -> SharedCache {
         Arc::clone(&self.cache)
     }
 
@@ -396,7 +488,7 @@ impl WindowsBackend {
     /// backend without restarting. Disabling caching also clears the
     /// existing entries.
     pub fn reconfigure_cache(&mut self, enable_caching: bool, cache_ttl_ms: u64) {
-        self.cache.lock().reconfigure(cache_ttl_ms, enable_caching);
+        with_cache(&self.cache, |c| c.reconfigure(cache_ttl_ms, enable_caching));
     }
 
     /// Replace the global element cap (used in multi-window scope
@@ -406,53 +498,122 @@ impl WindowsBackend {
         self.max_elements_global = max.max(1);
     }
 
-    /// Enumerate elements scoped by [`ScopeMode`].
+    /// Search the scope in `req` (see [`ElementSource::search`]).
     ///
-    /// - [`ScopeMode::ActiveWindow`] is exactly [`Backend::enumerate_foreground`].
-    /// - [`ScopeMode::ActiveMonitor`] enumerates every visible top-level
+    /// - [`ScopeMode::ActiveWindow`] walks the target window, through
+    ///   the cache.
+    /// - [`ScopeMode::ActiveMonitor`] walks every visible top-level
     ///   window whose frame overlaps [`PickContext::active_monitor`]
-    ///   (the focused window's monitor; see [`crate::app::resolve_active_monitor`]).
-    /// - [`ScopeMode::AllWindows`] enumerates every visible top-level
-    ///   window across all monitors.
+    ///   (the focused window's monitor; see
+    ///   [`crate::app::resolve_active_monitor`]).
+    /// - [`ScopeMode::AllWindows`] walks every visible top-level window
+    ///   across all monitors.
     ///
-    /// `ctx` is the snapshot of focus / cursor / monitor taken once at
-    /// the start of the pick, so enumeration and hint ordering agree
-    /// even if focus changes during the (slow) UIA walk.
+    /// `req.ctx` was captured once at the start of the pick, so the
+    /// search and the label order agree even if focus changes during
+    /// the (slow) UIA walk.
     ///
-    /// Multi-window modes aggregate per-window walks and apply the
-    /// [`Self::max_elements_global`] cap so a busy desktop can't render
+    /// Multi-window modes merge per-window walks and apply the
+    /// `max_elements_global` cap so a busy desktop can't render
     /// thousands of badges. The cap is enforced in walk order, so the
-    /// foreground window's elements are always present.
-    pub fn enumerate_by_scope(
-        &mut self,
-        mode: ScopeMode,
-        ctx: &PickContext,
-    ) -> anyhow::Result<Vec<Element>> {
+    /// target window's elements are always present.
+    fn search_scope(&mut self, req: &SearchRequest) -> anyhow::Result<Snapshot<UiaHandle>> {
         let span = tel_span!(
             "enumerate",
             cache = tracing::field::Empty,
             collected = tracing::field::Empty
         )
         .entered();
-        let result = match mode {
-            ScopeMode::ActiveWindow => self.enumerate_foreground(),
-            ScopeMode::ActiveMonitor => self.enumerate_active_monitor(ctx),
-            ScopeMode::AllWindows => self.enumerate_windows_filtered(ctx.foreground, |_| true),
+        let target = req.ctx.target.map(hwnd_of).unwrap_or_default();
+        let result = match req.scope {
+            ScopeMode::ActiveWindow => self.search_target(req.ctx.target),
+            ScopeMode::ActiveMonitor => self.search_active_monitor(&req.ctx, target),
+            ScopeMode::AllWindows => self
+                .search_windows_filtered(target, |_| true)
+                .map(merged_snapshot),
         };
         tel_record!(
             span,
             "collected",
-            result.as_ref().map_or(0, |e| e.len()) as u64
+            result.as_ref().map_or(0, |s| s.len()) as u64
         );
         result
     }
 
-    fn enumerate_active_monitor(&mut self, ctx: &PickContext) -> anyhow::Result<Vec<Element>> {
+    /// Active-window scope: the target window, through the cache.
+    fn search_target(&mut self, target: Option<WindowRef>) -> anyhow::Result<Snapshot<UiaHandle>> {
+        let Some(hwnd) = target.map(hwnd_of) else {
+            tracing::warn!("no foreground window");
+            return Ok(empty_snapshot());
+        };
+        let is_browser = is_browser_window(hwnd);
+        tracing::debug!(is_browser, "search_target: detected window kind");
+
+        // Cache lookup before any UIA work. A hit means we were called
+        // again on the same HWND inside the TTL: the "user pressed Esc,
+        // retrying" path. Only this path's own entries are used; the
+        // pre-warm worker's are walked again (roadmap step 8 changes
+        // that). Never cached: an empty result (#53).
+        tel_record_current!("cache", "miss");
+        let walked = get_or_walk(&self.cache, hwnd_to_key(hwnd), Origin::Hotkey, || {
+            self.walk(hwnd, is_browser)
+        });
+        let (walk, used) = match walked {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!(?hwnd, error = ?e, "foreground window walk failed");
+                return Ok(empty_snapshot());
+            }
+        };
+        tel_record_current!("cache", used.as_str());
+        match used {
+            CacheUse::Hit => {
+                tracing::debug!(cached = walk.len(), "search_target served from cache")
+            }
+            CacheUse::Rejected => {
+                tracing::debug!("cache entry from the pre-warm worker; walked again")
+            }
+            CacheUse::Miss => {}
+        }
+
+        // Per-role breakdown helps when a user reports "jumpkey didn't see
+        // button X in app Y" — the log shows whether the element was
+        // dropped by the role filter or never made it through the bounds
+        // / pattern checks at all.
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let mut by_role: HashMap<Role, usize> = HashMap::new();
+            for el in walk.elements.iter() {
+                *by_role.entry(el.role).or_insert(0) += 1;
+            }
+            tracing::debug!(collected = walk.len(), ?by_role, "search_target done");
+        }
+        Ok(walk.into_snapshot(used == CacheUse::Hit))
+    }
+
+    /// Walk `hwnd` (no cache).
+    fn walk(&self, hwnd: HWND, is_browser: bool) -> anyhow::Result<WindowWalk> {
+        let records = walk_window(
+            &self.automation,
+            &self.cache_request,
+            &self.desktop_condition,
+            hwnd,
+            is_browser,
+        )?;
+        Ok(WindowWalk::from_records(records))
+    }
+
+    fn search_active_monitor(
+        &mut self,
+        ctx: &PickContext,
+        target: HWND,
+    ) -> anyhow::Result<Snapshot<UiaHandle>> {
         // No resolvable monitor → overshoot to every window rather than
         // refuse to enumerate anything.
-        let Some(monitor_rect) = ctx.active_monitor else {
+        let Some(monitor) = ctx.active_monitor else {
             tracing::warn!("active monitor unresolved; falling back to all windows");
-            return self.enumerate_windows_filtered(ctx.foreground, |_| true);
+            return self
+                .search_windows_filtered(target, |_| true)
+                .map(merged_snapshot);
         };
         // Phase 5: tightened prune. The previous "any pixel overlaps"
         // check pulled in windows that just barely touched the active
@@ -460,9 +621,10 @@ impl WindowsBackend {
         // wasting a UIA walk per spurious match. Requiring 10% area
         // overlap drops those without losing any window the user
         // would actually consider "on this monitor".
-        self.enumerate_windows_filtered(ctx.foreground, |bounds| {
-            rect_overlap_fraction(&monitor_rect, bounds) >= 0.10
+        self.search_windows_filtered(target, |bounds| {
+            rect_overlap_fraction(&monitor, bounds) >= 0.10
         })
+        .map(merged_snapshot)
     }
 
     /// Shared implementation behind the multi-window scope modes.
@@ -484,11 +646,11 @@ impl WindowsBackend {
     /// `tracing` warning — better to return what we did manage to
     /// enumerate than abort the whole pick because one tab's UIA
     /// tree was unhealthy.
-    fn enumerate_windows_filtered<F>(
+    fn search_windows_filtered<F>(
         &mut self,
         foreground: HWND,
         mut accept: F,
-    ) -> anyhow::Result<Vec<Element>>
+    ) -> anyhow::Result<Vec<(Element, UIElement)>>
     where
         F: FnMut(&Bounds) -> bool,
     {
@@ -528,18 +690,14 @@ impl WindowsBackend {
         drop(list_span);
 
         // Walk the foreground pid group locally (sequentially through
-        // `enumerate_window`, which goes through the cache and binds
-        // UIElements into `self.elements`). This guarantees the
-        // hotkey-driven backend can invoke any element on the active
-        // window via `perform()` even if a parallel worker had
-        // pre-walked the same HWND.
+        // `walk_window_cached`, which goes through the cache).
         //
         // The foreground HWND is allowed the full per-window quota
         // (it's the user's primary target); other windows in the same
         // pid group share the smaller `PER_WINDOW_HINT_CAP_MULTI`
         // budget so a single chatty app can't crowd everything else
         // out of the overlay.
-        let mut out: Vec<Element> = Vec::with_capacity(64);
+        let mut out: Vec<(Element, UIElement)> = Vec::with_capacity(64);
         if let Some(pid) = foreground_pid {
             if let Some(group) = by_pid.remove(&pid) {
                 let mut group = group;
@@ -548,8 +706,8 @@ impl WindowsBackend {
                     if out.len() >= cap {
                         break;
                     }
-                    match self.enumerate_window(win.hwnd) {
-                        Ok(elements) => {
+                    match self.walk_window_cached(win.hwnd) {
+                        Ok(walk) => {
                             let remaining = cap - out.len();
                             let per_window = if win.hwnd == foreground {
                                 remaining
@@ -558,8 +716,12 @@ impl WindowsBackend {
                             };
                             // Drop occluded elements *before* the cap so
                             // hidden ones don't consume the window's quota.
-                            let visible =
-                                retain_unoccluded(elements, &occluders, |e| &e.bounds, &win);
+                            let visible = retain_unoccluded(
+                                walk.pairs().collect(),
+                                &occluders,
+                                |p: &(Element, UIElement)| &p.0.bounds,
+                                &win,
+                            );
                             out.extend(visible.into_iter().take(per_window));
                         }
                         Err(e) => {
@@ -655,120 +817,121 @@ impl WindowsBackend {
                 })
                 .collect();
 
-            // Merge in pid-group order so logging stays
-            // deterministic. `register_records` mints the global
-            // `ElementId`s and stuffs UIElements into `self.elements`
-            // so `perform()` works on every returned element.
+            // Merge in pid-group order so logging stays deterministic.
+            // The caller numbers the merged list into one snapshot.
             for group in walked {
                 if out.len() >= cap {
                     break;
                 }
                 let remaining = cap - out.len();
-                let take: Vec<WalkRecord> =
-                    group.into_iter().map(|w| w.0).take(remaining).collect();
-                let elements = self.register_records(take);
-                out.extend(elements);
+                out.extend(group.into_iter().map(|w| record_pair(w.0)).take(remaining));
             }
         }
 
-        tracing::info!(
-            collected = out.len(),
-            cap,
-            "enumerate_windows_filtered done"
-        );
+        tracing::info!(collected = out.len(), cap, "search_windows_filtered done");
         Ok(out)
     }
 
     /// Walk a single HWND, going through the cache first. Used by the
-    /// multi-window scope modes and by the foreground path.
-    pub fn enumerate_window(&mut self, hwnd: HWND) -> anyhow::Result<Vec<Element>> {
-        let key = hwnd_to_key(hwnd);
-        let lookup = self.cache.lock().lookup(key, self.generation);
-        if let Lookup::Hit(cached) = lookup {
-            return Ok(cached.as_ref().to_vec());
-        }
-        // Otherwise (no entry, or IDs from another generation: the
-        // pre-warm worker's backend, or before this backend's last
-        // reset) walk fresh, so `self.elements` holds UIElement
-        // handles for exactly these IDs when `perform()` runs.
-
+    /// multi-window scope modes for the target's process.
+    fn walk_window_cached(&mut self, hwnd: HWND) -> anyhow::Result<WindowWalk> {
         let is_browser = is_browser_window(hwnd);
-        let records = walk_window(
-            &self.automation,
-            &self.cache_request,
-            &self.desktop_condition,
-            hwnd,
-            is_browser,
-        )?;
-        let elements = self.register_records(records);
-
-        // Never cache an empty result: it's usually a page Chromium
-        // hadn't built yet (#53), and caching it would serve "nothing"
-        // again on the next press.
-        if !elements.is_empty() {
-            let shared: Arc<[Element]> = Arc::from(elements.clone().into_boxed_slice());
-            self.cache.lock().insert(key, shared, self.generation);
-        }
-        Ok(elements)
+        get_or_walk(&self.cache, hwnd_to_key(hwnd), Origin::Hotkey, || {
+            self.walk(hwnd, is_browser)
+        })
+        .map(|(walk, _)| walk)
     }
 
     /// Cache-warming walk of one HWND, for the pre-warm worker's
     /// backend. Returns `Ok(None)` without walking when the window
-    /// already has a fresh entry from *any* backend: replacing the
-    /// hotkey path's own entry with ours would turn its usable hit
-    /// ("Esc, retry") into a miss, because our IDs aren't valid there.
-    ///
-    /// This backend never performs actions, so each walk starts a new
-    /// ID table instead of growing one forever (each entry pins a UIA
-    /// element).
+    /// already has a fresh entry from *anyone*: replacing the hotkey
+    /// path's own entry with ours would turn its usable hit ("Esc,
+    /// retry") into a miss, because the hotkey path only uses its own
+    /// entries.
     pub fn warm_window(&mut self, hwnd: HWND) -> anyhow::Result<Option<usize>> {
         let key = hwnd_to_key(hwnd);
-        if self.cache.lock().has_fresh(key) {
+        if with_cache(&self.cache, |c| c.has_fresh(key)) {
             return Ok(None);
         }
-        self.elements.clear();
-        self.next_id = 0;
-        self.generation = Generation::next();
-
-        let is_browser = is_browser_window(hwnd);
-        let records = walk_window(
-            &self.automation,
-            &self.cache_request,
-            &self.desktop_condition,
-            hwnd,
-            is_browser,
-        )?;
-        let elements = self.register_records(records);
-        let count = elements.len();
-        // Never cache an empty result (#53); see `enumerate_window`.
-        if count > 0 {
-            self.cache
-                .lock()
-                .insert(key, Arc::from(elements.into_boxed_slice()), self.generation);
-        }
+        let walk = self.walk(hwnd, is_browser_window(hwnd))?;
+        let count = walk.len();
+        // Empty results are never cached (#53).
+        with_cache(&self.cache, |c| c.insert(key, walk, Origin::Prewarm));
         Ok(Some(count))
     }
+}
 
-    /// Drain a batch of [`WalkRecord`]s into `self.elements`,
-    /// minting fresh IDs and producing the public [`Element`] list
-    /// in the same order. Centralized so the foreground-,
-    /// single-window-, and multi-window-merge paths can't drift.
-    fn register_records(&mut self, records: Vec<WalkRecord>) -> Vec<Element> {
-        let _span = tel_span!("register", n = records.len() as u64).entered();
-        let mut out = Vec::with_capacity(records.len());
-        for rec in records {
-            let id = ElementId(self.next_id);
-            self.next_id = self.next_id.wrapping_add(1);
-            self.elements.insert(id, rec.element);
-            out.push(Element {
-                id,
-                role: rec.role,
-                name: rec.name,
-                bounds: rec.bounds,
-            });
-        }
-        out
+impl ElementSource for WindowsBackend {
+    type Handle = UiaHandle;
+
+    fn search(&mut self, req: &SearchRequest) -> anyhow::Result<Snapshot<UiaHandle>> {
+        self.search_scope(req)
     }
+
+    /// `PreCheck::Verify` is not implemented yet (roadmap step 6, PR 5)
+    /// and acts like `Skip`; nothing asks for it before then.
+    fn perform(&self, chosen: &Chosen<UiaHandle>, action: &Action, _check: PreCheck) -> Outcome {
+        let id = chosen.element().id;
+        let Some(el) = chosen.handle().get(chosen.slot()) else {
+            return Outcome::Failed(format!("unknown element id {id:?}"));
+        };
+        match perform_on(el, id, action) {
+            Ok(path) => Outcome::Done(path),
+            Err(e) => Outcome::failed(&e),
+        }
+    }
+}
+
+/// Carry out `action` on `el` and report how.
+fn perform_on(el: &UIElement, id: ElementId, action: &Action) -> anyhow::Result<ActionPath> {
+    Ok(match action {
+        // Invoke goes through the UIA pattern cascade — no cursor warp,
+        // works on virtualized / off-screen items, respects the app's
+        // accessibility hooks. Mouse-click is the explicit last resort
+        // for legacy controls that don't expose any pattern.
+        Action::Invoke => {
+            let path = invoke_smart(el).context("invoking element failed")?;
+            tel_record_current!("invoke_path", tracing::field::debug(path));
+            if path == ActionPath::MouseFallback {
+                tracing::warn!(?id, "no UIA pattern matched; used mouse-click fallback");
+            } else {
+                tracing::debug!(?id, ?path, "element invoked via UIA pattern");
+            }
+            path
+        }
+        // Click is the explicit "synthesize a real mouse click" action.
+        // Different semantics from Invoke — caller is opting in to
+        // cursor motion, useful for testing or for apps that only
+        // respond to genuine input.
+        Action::Click => {
+            el.click().context("element.click() failed")?;
+            ActionPath::Pointer
+        }
+        // RightClick and DoubleClick can't go through UIA — context
+        // menus and double-click activation aren't expressible as
+        // UIA patterns — so we synthesize real input. See `click_at`
+        // for the SendInput details.
+        Action::RightClick => {
+            click_at(el, MouseButton::Right, 1).context("synthesizing right-click failed")?;
+            ActionPath::Pointer
+        }
+        Action::DoubleClick => {
+            click_at(el, MouseButton::Left, 2).context("synthesizing double-click failed")?;
+            ActionPath::Pointer
+        }
+        Action::Focus => {
+            el.set_focus().context("element.set_focus() failed")?;
+            ActionPath::Focus
+        }
+        Action::Type(s) => {
+            el.send_text(s, 0).context("element.send_text() failed")?;
+            ActionPath::Typed
+        }
+        Action::Scroll { dx, dy } => {
+            scroll_element(el, *dx, *dy).context("scrolling element failed")?;
+            ActionPath::Scrolled
+        }
+    })
 }
 
 /// Build the per-process UIA cache request once, attaching every property
@@ -943,56 +1106,54 @@ pub(crate) fn hwnd_to_key(hwnd: HWND) -> WindowKey {
     hwnd.0 as usize as u64
 }
 
-/// Snapshot of "where the user is" taken once at the start of an
-/// element pick. Enumeration ([`WindowsBackend::enumerate_by_scope`])
-/// and label ordering ([`hint_anchor`]) both read from it, so they
-/// can't disagree if focus or the cursor moves during the UIA walk.
-#[derive(Debug, Clone, Copy)]
-pub struct PickContext {
-    /// Foreground window at capture time. May be null.
-    pub foreground: HWND,
-    /// Cursor position in physical screen pixels, if it could be read.
-    pub cursor: Option<(i32, i32)>,
-    /// The monitor that [`ScopeMode::ActiveMonitor`] targets, resolved
-    /// by [`crate::app::resolve_active_monitor`]. `None` when no monitor
-    /// could be determined; callers treat that as "no monitor constraint".
-    pub active_monitor: Option<Bounds>,
+/// The window a [`WindowRef`] names.
+pub fn hwnd_of(window: WindowRef) -> HWND {
+    HWND(window.0 as usize as *mut std::ffi::c_void)
 }
 
-impl PickContext {
-    /// Read the foreground window, cursor and monitors from Win32 and
-    /// resolve the active monitor.
-    pub fn capture() -> Self {
-        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+/// Capture "where the user is" once at the start of an element pick:
+/// the foreground window and its visible frame, the cursor, and the
+/// monitor [`ScopeMode::ActiveMonitor`] targets. The search and the
+/// label order both read it, so they can't disagree if focus or the
+/// cursor moves during the UIA walk.
+pub fn capture_context() -> PickContext {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
 
-        // SAFETY: these Win32 queries have no preconditions; every
-        // failure is mapped to `None` / a null handle and handled below.
-        unsafe {
-            let foreground = GetForegroundWindow();
-            let mut pt = POINT { x: 0, y: 0 };
-            let cursor = GetCursorPos(&mut pt).ok().map(|_| (pt.x, pt.y));
+    // SAFETY: these Win32 queries have no preconditions; every
+    // failure is mapped to `None` / a null handle and handled below.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let mut pt = POINT { x: 0, y: 0 };
+        let cursor = GetCursorPos(&mut pt).ok().map(|_| (pt.x, pt.y));
 
-            let has_foreground = !foreground.0.is_null();
-            let fg_is_shell = has_foreground && window_picker::is_shell_window(foreground);
-            let fg_monitor = if has_foreground && !fg_is_shell {
-                monitor_rect(MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL)).map(rect_bounds)
-            } else {
-                None
-            };
-            let cursor_monitor = cursor.and_then(|(x, y)| {
-                monitor_rect(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST))
-                    .map(rect_bounds)
-            });
+        let has_foreground = !foreground.0.is_null();
+        let fg_is_shell = has_foreground && window_picker::is_shell_window(foreground);
+        let fg_monitor = if has_foreground && !fg_is_shell {
+            monitor_rect(MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL)).map(rect_bounds)
+        } else {
+            None
+        };
+        let cursor_monitor = cursor.and_then(|(x, y)| {
+            monitor_rect(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST))
+                .map(rect_bounds)
+        });
+        // `visible_frame` tolerates stale / invalid HWNDs and reports
+        // `None` for them.
+        let target_frame = if has_foreground {
+            window_picker::visible_frame(foreground)
+        } else {
+            None
+        };
 
-            Self {
-                foreground,
-                cursor,
-                active_monitor: crate::app::resolve_active_monitor(
-                    fg_monitor,
-                    fg_is_shell,
-                    cursor_monitor,
-                ),
-            }
+        PickContext {
+            target: has_foreground.then(|| WindowRef(hwnd_to_key(foreground))),
+            target_frame,
+            cursor,
+            active_monitor: crate::app::resolve_active_monitor(
+                fg_monitor,
+                fg_is_shell,
+                cursor_monitor,
+            ),
         }
     }
 }
@@ -1022,36 +1183,6 @@ fn rect_bounds(r: RECT) -> Bounds {
         width: r.right - r.left,
         height: r.bottom - r.top,
     }
-}
-
-/// Resolve the point the element picker's shortest labels should
-/// radiate out from (see [`crate::app::hint_anchor`] for the rules).
-/// Returns `None` for [`HintOrder::Reading`] (keep enumeration order).
-pub fn hint_anchor(
-    order: HintOrder,
-    scope: ScopeMode,
-    ctx: &PickContext,
-    elements: &[Element],
-) -> Option<(i32, i32)> {
-    // The frame is only read where the rules use it, as before.
-    let target_frame = if order == HintOrder::Center
-        && scope == ScopeMode::ActiveWindow
-        && !ctx.foreground.0.is_null()
-    {
-        // SAFETY: `visible_frame` tolerates stale / invalid HWNDs and
-        // reports `None` for them.
-        unsafe { window_picker::visible_frame(ctx.foreground) }
-    } else {
-        None
-    };
-    let core = crate::app::PickContext {
-        target: (!ctx.foreground.0.is_null())
-            .then(|| crate::app::WindowRef(hwnd_to_key(ctx.foreground))),
-        target_frame,
-        cursor: ctx.cursor,
-        active_monitor: ctx.active_monitor,
-    };
-    crate::app::hint_anchor(order, scope, &core, elements)
 }
 
 /// Fraction of the window's frame area that overlaps `monitor`, in
@@ -1174,154 +1305,6 @@ fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-impl Backend for WindowsBackend {
-    fn enumerate_foreground(&mut self) -> anyhow::Result<Vec<Element>> {
-        // SAFETY: `GetForegroundWindow` has no preconditions and may return a
-        // null handle, which we check below.
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() {
-            tracing::warn!("no foreground window");
-            return Ok(Vec::new());
-        }
-
-        let is_browser = is_browser_window(hwnd);
-        tracing::debug!(is_browser, "enumerate_foreground: detected window kind");
-
-        // Cache lookup before any UIA work. A hit means we were called
-        // again on the same HWND inside the TTL — either the
-        // "user pressed Esc, retrying" path or, with Phase 4 in
-        // place, the pre-warm worker beating the user to the walk
-        // after a foreground change. We only honor a hit from this
-        // backend's current ID generation: an entry from another
-        // backend, or from before our last reset, has ID numbers that
-        // may exist in `self.elements` but name different UIA
-        // elements, so picking would act on the wrong control
-        // (issue #22).
-        let key = hwnd_to_key(hwnd);
-        tel_record_current!("cache", "miss");
-        let lookup = self.cache.lock().lookup(key, self.generation);
-        match lookup {
-            Lookup::Hit(cached) => {
-                tel_record_current!("cache", "hit");
-                tracing::debug!(
-                    cached = cached.len(),
-                    "enumerate_foreground served from cache"
-                );
-                return Ok(cached.as_ref().to_vec());
-            }
-            Lookup::OtherGeneration => {
-                tel_record_current!("cache", "hit_rejected");
-                tracing::debug!(
-                    "cache entry from another ID generation; rewalking to bind UIElements"
-                );
-            }
-            Lookup::Miss => {}
-        }
-
-        // Reset the local UIElement registry on a real miss; we hand
-        // out fresh IDs starting from zero so old badges from the
-        // previous walk can't be invoked by mistake. Starting a new
-        // generation makes every cache entry minted against the old
-        // table unusable to us, since its ID numbers are about to be
-        // reused.
-        self.elements.clear();
-        self.next_id = 0;
-        self.generation = Generation::next();
-
-        let records = match walk_window(
-            &self.automation,
-            &self.cache_request,
-            &self.desktop_condition,
-            hwnd,
-            is_browser,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(?hwnd, error = ?e, "foreground window walk failed");
-                return Ok(Vec::new());
-            }
-        };
-        let out = self.register_records(records);
-
-        // Refresh the cache with the just-collected elements so the
-        // next call within `cache_ttl_ms` can short-circuit the walk
-        // entirely. The cache holds an `Arc<[Element]>` so subsequent
-        // cache hits are a single refcount bump even for a 2k-element
-        // browser walk.
-        //
-        // Never cache an empty result (#53): it's usually a page
-        // Chromium hadn't built yet, and the next press should walk.
-        if !out.is_empty() {
-            let shared: Arc<[Element]> = Arc::from(out.clone().into_boxed_slice());
-            self.cache.lock().insert(key, shared, self.generation);
-        }
-
-        // Per-role breakdown helps when a user reports "jumpkey didn't see
-        // button X in app Y" — the log shows whether the element was
-        // dropped by the role filter or never made it through the bounds
-        // / pattern checks at all.
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            let mut by_role: HashMap<Role, usize> = HashMap::new();
-            for el in &out {
-                *by_role.entry(el.role).or_insert(0) += 1;
-            }
-            tracing::debug!(collected = out.len(), ?by_role, "enumerate_foreground done");
-        }
-
-        Ok(out)
-    }
-
-    fn perform(&mut self, id: ElementId, action: Action) -> anyhow::Result<()> {
-        let el = self
-            .elements
-            .get(&id)
-            .with_context(|| format!("unknown element id {id:?}"))?;
-
-        match action {
-            // Invoke goes through the UIA pattern cascade — no cursor warp,
-            // works on virtualized / off-screen items, respects the app's
-            // accessibility hooks. Mouse-click is the explicit last resort
-            // for legacy controls that don't expose any pattern.
-            Action::Invoke => {
-                let path = invoke_smart(el).context("invoking element failed")?;
-                tel_record_current!("invoke_path", tracing::field::debug(path));
-                if path == InvokePath::MouseFallback {
-                    tracing::warn!(?id, "no UIA pattern matched; used mouse-click fallback");
-                } else {
-                    tracing::debug!(?id, ?path, "element invoked via UIA pattern");
-                }
-            }
-            // Click is the explicit "synthesize a real mouse click" action.
-            // Different semantics from Invoke — caller is opting in to
-            // cursor motion, useful for testing or for apps that only
-            // respond to genuine input.
-            Action::Click => {
-                el.click().context("element.click() failed")?;
-            }
-            // RightClick and DoubleClick can't go through UIA — context
-            // menus and double-click activation aren't expressible as
-            // UIA patterns — so we synthesize real input. See `click_at`
-            // for the SendInput details.
-            Action::RightClick => {
-                click_at(el, MouseButton::Right, 1).context("synthesizing right-click failed")?;
-            }
-            Action::DoubleClick => {
-                click_at(el, MouseButton::Left, 2).context("synthesizing double-click failed")?;
-            }
-            Action::Focus => {
-                el.set_focus().context("element.set_focus() failed")?;
-            }
-            Action::Type(s) => {
-                el.send_text(&s, 0).context("element.send_text() failed")?;
-            }
-            Action::Scroll { dx, dy } => {
-                scroll_element(el, dx, dy).context("scrolling element failed")?;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Which physical mouse button [`click_at`] should synthesize. Kept
 /// here rather than in [`crate::Action`] because mapping is internal
 /// to the Windows backend — other backends might express the same
@@ -1420,18 +1403,6 @@ fn click_at(el: &UIElement, button: MouseButton, count: u8) -> anyhow::Result<()
     Ok(())
 }
 
-/// Which path through [`invoke_smart`] succeeded. Surfaced via tracing so we
-/// can spot apps that consistently fall through to the mouse fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InvokePath {
-    Invoke,
-    Toggle,
-    SelectionItem,
-    ExpandCollapse,
-    LegacyDefaultAction,
-    MouseFallback,
-}
-
 /// Try every UIA pattern that could plausibly "invoke" `el`, in order of
 /// specificity, and return which one worked. Falls back to a synthesized
 /// mouse click only when every pattern path has been exhausted.
@@ -1449,20 +1420,20 @@ enum InvokePath {
 /// 6. [`UIElement::click`] — synthesized mouse click. Last resort: warps
 ///    the cursor and is the only thing that works for some pre-UIA Win32
 ///    controls. We prefer never to hit this path.
-fn invoke_smart(el: &UIElement) -> anyhow::Result<InvokePath> {
+fn invoke_smart(el: &UIElement) -> anyhow::Result<ActionPath> {
     if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
         if p.invoke().is_ok() {
-            return Ok(InvokePath::Invoke);
+            return Ok(ActionPath::Invoke);
         }
     }
     if let Ok(p) = el.get_pattern::<UITogglePattern>() {
         if p.toggle().is_ok() {
-            return Ok(InvokePath::Toggle);
+            return Ok(ActionPath::Toggle);
         }
     }
     if let Ok(p) = el.get_pattern::<UISelectionItemPattern>() {
         if p.select().is_ok() {
-            return Ok(InvokePath::SelectionItem);
+            return Ok(ActionPath::SelectionItem);
         }
     }
     if let Ok(p) = el.get_pattern::<UIExpandCollapsePattern>() {
@@ -1470,16 +1441,16 @@ fn invoke_smart(el: &UIElement) -> anyhow::Result<InvokePath> {
         // most controls. Collapsing on Invoke would surprise the user (you
         // pressed a hint to *do* the thing, not to undo it).
         if p.expand().is_ok() {
-            return Ok(InvokePath::ExpandCollapse);
+            return Ok(ActionPath::ExpandCollapse);
         }
     }
     if let Ok(p) = el.get_pattern::<UILegacyIAccessiblePattern>() {
         if p.do_default_action().is_ok() {
-            return Ok(InvokePath::LegacyDefaultAction);
+            return Ok(ActionPath::LegacyDefaultAction);
         }
     }
     el.click().context("element.click() failed")?;
-    Ok(InvokePath::MouseFallback)
+    Ok(ActionPath::MouseFallback)
 }
 
 /// Scroll a UIA element by the requested pixel delta.
@@ -2159,9 +2130,8 @@ fn try_record_web_element(el: &UIElement, ct: ControlType) -> Option<WalkRecord>
     None
 }
 
-/// Build a [`WalkRecord`] for a recorded UIA element. ID assignment
-/// and registration in [`WindowsBackend::elements`] happen later, on
-/// the merging thread; this function only does in-process reads
+/// Build a [`WalkRecord`] for a recorded UIA element. Slot numbering
+/// happens later, on the merging thread; this function only does in-process reads
 /// (cached bounding rect + name) so it is safe to call from any
 /// MTA-initialized worker.
 fn create_walk_record(el: &UIElement, role: Role) -> Option<WalkRecord> {

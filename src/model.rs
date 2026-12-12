@@ -1,11 +1,9 @@
 //! Normalized representation of on-screen interactable elements.
 
-/// Stable, opaque identifier for an [`Element`] within a single enumeration
-/// pass. Backends are free to choose any encoding; consumers must not assume
-/// any structure.
-///
-/// IDs are not guaranteed to remain valid across enumerations — call
-/// [`crate::Backend::enumerate_foreground`] again to refresh.
+/// Identifies an [`Element`] within the [`crate::app::Snapshot`] it came
+/// from: its slot in that snapshot's handle table. Meaningless outside
+/// that snapshot; the snapshot carries the table, so an id can't be
+/// used against another search's elements (issue #22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ElementId(pub u64);
 
@@ -165,7 +163,7 @@ pub enum Role {
 /// A single interactable thing discovered on screen.
 #[derive(Debug, Clone)]
 pub struct Element {
-    /// Backend-assigned identifier.
+    /// Slot in its snapshot's handle table.
     pub id: ElementId,
     /// Semantic role.
     pub role: Role,

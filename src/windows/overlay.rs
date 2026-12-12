@@ -92,6 +92,7 @@ const WM_SCROLL_DISMISS: u32 = 0x8000;
 const WM_MOUSEHWHEEL_RAW: u32 = 0x020E;
 
 pub use crate::app::hints::{Hint, PickModifier};
+use crate::app::{PickKey, PickSession, PickStep};
 
 /// What [`pick_hint`] returns on a successful pick: which hint was
 /// chosen, plus the modifier (if any) the user held to influence what
@@ -639,7 +640,9 @@ fn focus_loss_reason(ms_since_button: Option<u64>) -> CancelReason {
 struct OverlayState {
     laid: Vec<LaidHint>,
     style: HintStyle,
-    typed: String,
+    /// The label matcher: what has been typed, and what each key does
+    /// (platform-free, `crate::app::pick`).
+    session: PickSession,
     /// Index into `laid` of the chosen entry, set by `key_down` on a full
     /// label match. `None` means "user cancelled or window closed."
     selected: Option<usize>,
@@ -713,10 +716,11 @@ impl OverlayState {
                 });
             }
         }
+        let session = PickSession::new(laid.iter().map(|h| h.label.clone()).collect());
         Self {
             laid,
             style,
-            typed: String::new(),
+            session,
             selected: None,
             modifier: PickModifier::None,
             done: false,
@@ -863,7 +867,8 @@ impl OverlayState {
         text: &HintText,
     ) {
         // Hide hints whose label doesn't match the typed prefix.
-        if !self.typed.is_empty() && !laid.label.starts_with(&self.typed) {
+        let typed = self.session.typed();
+        if !typed.is_empty() && !laid.label.starts_with(typed) {
             return;
         }
 
@@ -998,57 +1003,36 @@ impl OverlayState {
     }
 
     fn key_down(&mut self, vk: u32, scancode: u32) {
-        if vk == VK_ESCAPE.0 as u32 {
-            self.selected = None;
-            self.cancel = CancelReason::Esc;
-            self.done = true;
-            return;
-        }
-        if vk == VK_BACK.0 as u32 {
-            self.typed.pop();
-            crate::telemetry::note_backspace();
-            return;
-        }
-        // Translate through the active keyboard layout so any key in the
-        // alphabet (digits, `;`, Dvorak/Cyrillic letters…) is matchable.
-        // The QWERTY character of the same physical key is accepted too,
-        // for alphabets that fell back to QWERTY on keys the layout can't
-        // render — but only when the OS character isn't used by any label,
-        // so a mistyped key on Dvorak resets instead of silently matching
-        // its QWERTY twin. Non-character keys (Shift, Ctrl, F-keys) are
-        // ignored.
-        let (os_char, qwerty_char) = super::keyboard_layout::key_chars(vk, scancode);
-        let in_labels = |c: char| self.laid.iter().any(|h| h.label.contains(c));
-        let ch = match os_char {
-            Some(c) if in_labels(c) => Some(c),
-            _ => qwerty_char.filter(|c| in_labels(*c)).or(os_char),
+        let key = if vk == VK_ESCAPE.0 as u32 {
+            PickKey::Esc
+        } else if vk == VK_BACK.0 as u32 {
+            PickKey::Backspace
+        } else {
+            // The characters the key produces on the active layout and on
+            // QWERTY; the matcher decides which one counts.
+            let (os, qwerty) = super::keyboard_layout::key_chars(vk, scancode);
+            PickKey::Char { os, qwerty }
         };
-        // Keys outside the alphabet are ignored like before, except letters,
-        // which keep the old "wrong letter resets the prefix" behaviour. So
-        // a stray `,` mid-label doesn't throw away what was typed.
-        let ch = ch.filter(|c| in_labels(*c) || c.is_alphabetic());
-        if let Some(ch) = ch {
-            self.typed.push(ch);
+        // Modifiers only matter on the key that completes a label, and
+        // this is that key's own event, so reading them now is reading
+        // them "on the completing keystroke".
+        let step = self.session.on_key(key, current_modifier());
+        if step.typed_a_char() {
             crate::telemetry::note_key();
-
-            if let Some(idx) = self.laid.iter().position(|h| h.label == self.typed) {
-                // Sample modifiers *only* on the completing keystroke.
-                // Sampling on every prefix character would force the
-                // user to hold Ctrl/Shift continuously across a
-                // multi-letter label — annoying and easy to fumble.
-                // Reading state once at completion is also the
-                // semantically correct moment: it's the keystroke that
-                // commits the pick.
-                self.modifier = current_modifier();
-                self.selected = Some(idx);
+        }
+        match step {
+            PickStep::Cancel => {
+                self.selected = None;
+                self.cancel = CancelReason::Esc;
                 self.done = true;
-                return;
             }
-
-            let any_prefix = self.laid.iter().any(|h| h.label.starts_with(&self.typed));
-            if !any_prefix {
-                self.typed.clear();
+            PickStep::Erased => crate::telemetry::note_backspace(),
+            PickStep::Complete { index, modifier } => {
+                self.modifier = modifier;
+                self.selected = Some(index);
+                self.done = true;
             }
+            PickStep::Unchanged | PickStep::Typed | PickStep::Reset => {}
         }
     }
 }
@@ -1067,13 +1051,7 @@ fn current_modifier() -> PickModifier {
     unsafe {
         let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & PRESSED != 0;
         let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & PRESSED != 0;
-        if ctrl {
-            PickModifier::Ctrl
-        } else if shift {
-            PickModifier::Shift
-        } else {
-            PickModifier::None
-        }
+        PickModifier::from_held(ctrl, shift)
     }
 }
 
@@ -2071,7 +2049,7 @@ impl PersistentOverlay {
         // hides non-matching badges. Clippy can't see through the
         // wnd_proc indirection that flips `state.done`, so silence the
         // "not mutated in the loop body" lint here.
-        let mut last_typed_len = state.typed.len();
+        let mut last_typed_len = state.session.typed().len();
         let mut msg = MSG::default();
         #[allow(clippy::while_immutable_condition)]
         while !state.done {
@@ -2084,9 +2062,9 @@ impl PersistentOverlay {
             if state.done {
                 break;
             }
-            if state.typed.len() != last_typed_len {
+            if state.session.typed().len() != last_typed_len {
                 state.render_to_dib(self.hwnd, self.mem_dc, self.bits, self.width, self.height);
-                last_typed_len = state.typed.len();
+                last_typed_len = state.session.typed().len();
             }
         }
         crate::tel_event!("key_complete");
@@ -2867,7 +2845,15 @@ pub mod bench {
 
         /// Simulate the user having typed `prefix` (hides non-matching hints).
         pub fn set_typed(&mut self, prefix: &str) {
-            self.0.typed = prefix.to_string();
+            let labels = self.0.laid.iter().map(|h| h.label.clone()).collect();
+            self.0.session = PickSession::new(labels);
+            for c in prefix.chars() {
+                let key = PickKey::Char {
+                    os: Some(c),
+                    qwerty: Some(c),
+                };
+                self.0.session.on_key(key, PickModifier::None);
+            }
         }
 
         /// The most common first letter among multi-letter labels: typing
