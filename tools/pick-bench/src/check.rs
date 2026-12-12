@@ -60,6 +60,8 @@ pub const CASES: &[&str] = &[
     "switch-picker",
     "lone-alt",
     "menu-win32",
+    "scroll-basic",
+    "scroll-to-pick",
 ];
 
 const SHOW_TIMEOUT: Duration = Duration::from_secs(5);
@@ -80,6 +82,7 @@ struct Rig {
     labels: LabelsFile,
     element: Chord,
     window: Chord,
+    scroll: Chord,
 }
 
 /// One repetition's result.
@@ -151,11 +154,12 @@ pub fn run(opts: Options) -> Result<()> {
     };
     let element = chord("pick_element")?;
     let window_chord = chord("pick_window")?;
+    let scroll_chord = chord("scroll_mode")?;
     let tmpl = template.clone();
     check_chords_free(
         &["check".to_string()],
         &move |_| tmpl.clone(),
-        std::slice::from_ref(&element.text),
+        &[element.text.clone(), scroll_chord.text.clone()],
     )?;
 
     let run_id = format!(
@@ -208,6 +212,7 @@ pub fn run(opts: Options) -> Result<()> {
         labels: LabelsFile::new(labels_path),
         element,
         window: window_chord,
+        scroll: scroll_chord,
     };
 
     let mut results: BTreeMap<String, (usize, usize, Vec<String>)> = BTreeMap::new();
@@ -331,6 +336,8 @@ fn run_case(rig: &mut Rig, case: &str, rep: usize) -> CaseResult {
         "switch-picker" => switch_picker(rig, rep),
         "lone-alt" => lone_alt(rig),
         "menu-win32" => menu_win32(rig),
+        "scroll-basic" => scroll_basic(rig, rep),
+        "scroll-to-pick" => scroll_to_pick(rig),
         other => bail!("no such case {other}"),
     }
 }
@@ -880,6 +887,87 @@ fn switch_picker(rig: &mut Rig, rep: usize) -> CaseResult {
     let want = format!("click:{id}");
     if s1.get("last") != Some(&want) {
         fail!("wrong action: {:?}, wanted {want}", s1.get("last"));
+    }
+    Ok(Ok(String::new()))
+}
+
+/// Turn scroll mode on with the pointer over the fixture's scroll box.
+/// Returns the indicator's window and where the pointer was, or `None`
+/// (pointer put back) when no indicator showed.
+fn enter_scroll(rig: &mut Rig) -> Result<Option<(isize, (i32, i32))>> {
+    let saved = input::pointer();
+    let Some(r) = rig.uia.rect_of_id(rig.target.hwnd, "scroller") else {
+        bail!("UI Automation can't find #scroller on the fixture page");
+    };
+    input::move_pointer(r[0] + r[2] / 2, r[1] + r[3] / 2)?;
+    pump_sleep(Duration::from_millis(100));
+    let Some(indicator) = press_and_show(rig, &rig.scroll.clone())? else {
+        input::move_pointer(saved.0, saved.1)?;
+        return Ok(None);
+    };
+    // Discovery fills in the areas; let it settle.
+    pump_sleep(Duration::from_millis(300));
+    Ok(Some((indicator, saved)))
+}
+
+/// Scroll mode: `j` (or `k`, every other repeat, so the box never runs
+/// out of room) scrolls the box under the pointer and doesn't reach the
+/// page as a key; Esc ends the mode (the indicator closes) without
+/// reaching the page either.
+fn scroll_basic(rig: &mut Rig, rep: usize) -> CaseResult {
+    let s0 = ready_page(rig)?;
+    let Some((indicator, saved)) = enter_scroll(rig)? else {
+        fail!("no scroll indicator");
+    };
+    let keys = if rep % 2 == 0 { "jjj" } else { "kkk" };
+    input::type_text(keys)?;
+    let scroll0 = num(&s0, "scroll");
+    pump_until_every(Duration::from_secs(1), Duration::from_millis(20), || {
+        num(&page_state(rig.target.hwnd), "scroll") > scroll0
+    });
+    input::tap_escape()?;
+    let closed = wait_hidden(rig, indicator, HIDE_TIMEOUT);
+    pump_sleep(Duration::from_millis(200));
+    input::move_pointer(saved.0, saved.1)?;
+    let s1 = page_state(rig.target.hwnd);
+    if !closed {
+        fail!("scroll indicator still showing after Esc");
+    }
+    if num(&s1, "scroll") <= num(&s0, "scroll") {
+        fail!("nothing scrolled");
+    }
+    if num(&s1, "keys") != num(&s0, "keys") {
+        fail!("scroll keys reached the page");
+    }
+    if num(&s1, "esc") != num(&s0, "esc") {
+        fail!("Esc reached the page");
+    }
+    Ok(Ok(String::new()))
+}
+
+/// The element hotkey during scroll mode ends the mode and labels the
+/// page.
+fn scroll_to_pick(rig: &mut Rig) -> CaseResult {
+    ready_page(rig)?;
+    let Some((indicator, saved)) = enter_scroll(rig)? else {
+        fail!("no scroll indicator");
+    };
+    let _ = rig.labels.next(Duration::from_millis(1)); // nothing stale
+    input::send_chord(&rig.element.clone())?;
+    let labels = rig.labels.next(SHOW_TIMEOUT);
+    let closed = wait_hidden(rig, indicator, HIDE_TIMEOUT);
+    pump_sleep(Duration::from_millis(150));
+    input::tap_escape()?;
+    pump_sleep(Duration::from_millis(300));
+    input::move_pointer(saved.0, saved.1)?;
+    if !closed {
+        fail!("scroll indicator still showing after the pick hotkey");
+    }
+    let Some(labels) = labels else {
+        fail!("no labels after the pick hotkey");
+    };
+    if labels.is_empty() {
+        fail!("the pick found nothing");
     }
     Ok(Ok(String::new()))
 }

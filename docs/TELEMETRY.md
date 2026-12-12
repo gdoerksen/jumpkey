@@ -119,6 +119,7 @@ milestones. Attributes:
 | `discover_ms` | Time to find all areas (`FindAll` on a worker). |
 | `first_from` | Where the instant first area came from: `point` (under the cursor), `focus` (the focused element) or `window` (no scrollable element; the client area). |
 | `keys` | Scroll keys pressed: `h j k l` presses, jumps and area switches. |
+| `hook_install_us` | Time to enter scroll mode on the input thread: install the keyboard and mouse hooks and the WinEvents, and read the held keys. |
 | `duration_ms` | How long scroll mode was on. |
 | `exit_by` | How it ended: `esc`, `hotkey`, `click`, `unused_keys` (three unused keys in a row), `foreground` (another window came to the front), `pick` / `settings` (that hotkey was pressed), `lock` (session locked or the desktop switched), `quit` (jumpkey exited). |
 

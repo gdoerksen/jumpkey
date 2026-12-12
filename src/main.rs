@@ -249,6 +249,9 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
         config.performance.cache_ttl_ms,
     );
     let uia = UiaWorker::start(cache.clone(), config.scope.max_elements)?;
+    // Keyboard and mouse hooks run on this thread, installed only while
+    // a mode runs. Started now so a failure shows at startup.
+    let input = jumpkey::windows::input::InputThread::start()?;
 
     // Phase 4: spin up the foreground-tracking pre-warm worker so the
     // hotkey path can serve from a hot cache. Held in a binding whose
@@ -373,7 +376,7 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
     };
     tracing::info!(autostart = cli.autostart, "startup complete");
 
-    let mut shell = Shell::new(config, runtime, hotkeys, tray, cache, uia);
+    let mut shell = Shell::new(config, runtime, hotkeys, tray, cache, uia, input);
     let mut driver: Driver<Handles> = Driver::new();
 
     // Win32 message loop. `GetMessageW` is required on this thread for the

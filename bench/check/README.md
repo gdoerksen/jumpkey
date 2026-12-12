@@ -24,6 +24,8 @@ page. The harness reads only that page's title.
 | `switch-picker` | Element hotkey while the window picker's labels show, then types a button's label | The window labels close, the element labels are on the page (not jumpkey's own window), and the button is clicked |
 | `lone-alt` | On the Win32 check window, taps Alt alone while labels show | The window never enters menu-bar mode |
 | `menu-win32` | Opens a popup menu on the check window, then shows labels and presses Esc | The menu stays open while labels show and after Esc |
+| `scroll-basic` | Scroll mode with the pointer over the page's scroll box, `j` three times, then Esc | The box scrolled, no key or Esc reached the page, and the indicator closed |
+| `scroll-to-pick` | The element hotkey during scroll mode | Scroll mode ends (the indicator closes) and the element picker labels the page |
 
 The chords come from `bench/config/check.toml` and contain no Alt: with
 `RegisterHotKey`, the chord reaches the app first, and Alt closes Win32
