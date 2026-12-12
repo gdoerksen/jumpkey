@@ -14,6 +14,69 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-12: pick flow on snapshots (roadmap step 6, PR 1b)
+
+**Verdict: no change anyone can see, once a cache race was fixed.**
+
+- **Builds:** A = `fd3f26e` (main), B = `950c952` (PR 1b), then
+  `7f81da3` (PR 1b with the fix below). Release with `telemetry`.
+- **Command:** `pick-bench --preset baseline --exe-a … --exe-b …`
+  (`102455-ab-step6-pr1b`): every scenario × three patterns,
+  active-window scope, 30 presses per build in alternating blocks of 5.
+
+**A/B, hotkey → visible p50:** 29 of 30 scenario × pattern rows were
+within noise (median |difference| 1.5 %; the floor is about 2.5 % or
+4 ms). No timeouts. jumpkey CPU per press 34.2 vs 34.4 ms; idle CPU,
+Esc → hidden and main-thread stalls unchanged. The rows just over the
+floor (VS Code `switch-then-press:300` +5 %, tabs
+`switch-then-press:2000` +6.5 %, Explorer −2.5 to −2.8 %) didn't
+repeat a pattern and are treated as noise.
+
+**The exception: Edge `repeat-press:300`, p50 14.7 → 167 ms.** Every
+block on B went hit, miss, *rejected*, hit, miss instead of main's hit,
+miss, hit, miss, hit. A debug-logged rerun (`114301-edge-race`) showed
+why:
+
+- The pre-warm worker starts walking Edge just before the press does,
+  and both walks take about 250–275 ms.
+- Whichever walk finishes last owns the cache entry. On main the
+  press finished ~15 ms after the pre-warm; on B the press's walk is
+  ~14 ms faster, so the pre-warm finished ~5 ms after it and replaced
+  the press's entry. The next press refuses pre-warm entries and
+  walks again.
+- The race is on main too; main was winning it by luck.
+
+**Fix (`7f81da3`): the newest walk wins.** Entries record when their
+walk started, and an insert only replaces an entry whose walk started
+no later. Rerun (`edge-race-fixed`): B's blocks match main's (hit,
+miss, hit, miss, hit, no rejections; the cache kept the press's walk
+12 times), and B's misses were ~13 ms faster (about 267 vs 282 ms).
+
+**Live checks (`--check`, `expected-main.json`):** identical to PR 0 on
+both `950c952` and `7f81da3`. 9 cases pass 10/10; the 5 known failures
+(`focus-kept`, `toggle`, `toggle-during-search`, `rapid-x3`,
+`menu-win32`) fail the same way, for PR 2 and PR 4 to fix.
+
+**Not re-run:** the full A/B on `7f81da3`. The fix only matters when
+two walks of the same window overlap.
+
+**Where the hour went** (wall time 60.2 min, from the records):
+
+| Phase | Time |
+|---|---|
+| Restarting jumpkey between blocks (330 × ~4.5 s; startup ~2.9 s) | 26.9 min |
+| Presses, `switch-then-press:2000` | 19.7 min |
+| Presses, `switch-then-press:300` | 6.1 min |
+| Presses, `repeat-press:300` | 3.2 min |
+| Scenario changes | 2.2 min |
+| Pattern changes | 1.7 min |
+| Idle measurement (once per build) | 20 s |
+
+Removing the startup splash (PR #43) should take ~2.5 s off each
+restart, roughly 15 min per baseline run.
+
+---
+
 ## 2026-11-22: baseline before step 6 (`222443-baseline-step6-pr0`)
 
 **The reference for roadmap step 6.** It replaces `154236-baseline`,
