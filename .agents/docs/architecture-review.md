@@ -2250,8 +2250,10 @@ the home row in Dvorak and Colemak, like Homerow.
   HalfPageDown)`, `SelectArea(i)`, `Exit`, `PassThrough`. This is the
   Appendix A pattern (pure transition, effects run by a Win32 shell) on a
   small scale.
-- **Keyboard hook** (`src/windows/scroll/hook.rs`): `WH_KEYBOARD_LL`,
-  installed only while the mode is active, on a **dedicated hook thread**
+- **Keyboard hook** (`src/windows/input/scroll.rs`; since step 6 PR 3
+  on jumpkey's one long-lived input thread, `src/windows/input/`):
+  `WH_KEYBOARD_LL`, installed only while the mode is active, on a
+  **dedicated hook thread**
   whose callback only maps the event (`key_from_ll` into a
   `KeyTracker`, giving a `jumpkey::input::KeyEvent`) and posts it to the
   main loop (spike #34: a callback slower than ~320 ms loses keys).

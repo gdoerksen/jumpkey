@@ -216,7 +216,7 @@ fn digit_index(key: Key) -> Option<usize> {
     }
 }
 
-/// Key decisions for one scroll mode session. Lives on the hook thread.
+/// Key decisions for one scroll mode session. Lives on the input thread.
 #[derive(Debug, Clone)]
 pub struct ScrollMode {
     areas: Vec<Area>,
@@ -890,7 +890,7 @@ mod tests {
         }
     }
 
-    /// A session plus a key tracker, as the hook thread holds them.
+    /// A session plus a key tracker, as the input thread holds them.
     struct Rig {
         mode: ScrollMode,
         t: KeyTracker,

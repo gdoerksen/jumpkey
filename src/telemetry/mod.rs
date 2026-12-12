@@ -427,6 +427,7 @@ mod schema_tests {
             discover_ms = tracing::field::Empty,
             first_from = tracing::field::Empty,
             keys = tracing::field::Empty,
+            hook_install_us = 140u64,
             duration_ms = tracing::field::Empty,
             exit_by = tracing::field::Empty
         );

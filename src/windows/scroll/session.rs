@@ -1,8 +1,8 @@
 //! One scroll mode session, driven from jumpkey's main loop (not a nested
 //! loop, so the hotkey toggles the mode instead of queueing, #47).
 //!
-//! [`ScrollSession::start`] installs the hook thread, starts the engine
-//! and a discovery worker. Both post `wake_message` to the main thread;
+//! [`ScrollSession::start`] enters scroll mode on the input thread
+//! (hooks in), starts the engine and a discovery worker. Both post `wake_message` to the main thread;
 //! the main loop then calls [`ScrollSession::on_wake`], which runs the
 //! queued effects and says when the session is over. [`ScrollSession::end`]
 //! tears everything down, puts the pointer back and writes telemetry.
@@ -25,11 +25,12 @@ use crate::model::Bounds;
 use crate::scroll::{
     arrange_areas, Area, Chords, Effect, ExitReason, FirstFrom, MotionConfig, PickKind,
 };
+use crate::windows::input::scroll::{HookConfig, ScrollHook};
+use crate::windows::input::InputThread;
 use crate::windows::scroll::areas::{
     all_areas, client_bounds, cursor_over, first_area, window_bounds,
 };
 use crate::windows::scroll::engine::Engine;
-use crate::windows::scroll::hook::{HookConfig, ScrollHook};
 use crate::windows::scroll::indicator::Indicator;
 
 #[cfg(feature = "telemetry")]
@@ -133,6 +134,7 @@ fn is_own_window(hwnd: HWND) -> bool {
 impl ScrollSession {
     /// Start a session on the foreground window.
     pub fn start(
+        input: &InputThread,
         chords: Chords,
         motion: MotionConfig,
         main_thread_id: u32,
@@ -162,13 +164,14 @@ impl ScrollSession {
             cursor = POINT { x: cx, y: cy };
         }
 
-        let hook = ScrollHook::start(HookConfig {
-            chords,
-            main_thread_id,
-            wake_message,
-            foreground: target,
-        })
-        .map_err(StartError::Failed)?;
+        let hook = input
+            .enter_scroll(HookConfig {
+                chords,
+                main_thread_id,
+                wake_message,
+                foreground: target,
+            })
+            .map_err(StartError::Failed)?;
         let engine = Engine::start(motion, hook.real_mods()).map_err(StartError::Failed)?;
 
         let (tx, discovered) = mpsc::channel();
@@ -203,6 +206,7 @@ impl ScrollSession {
             discover_ms = tracing::field::Empty,
             first_from = tracing::field::Empty,
             keys = tracing::field::Empty,
+            hook_install_us = hook.install_us(),
             duration_ms = tracing::field::Empty,
             exit_by = tracing::field::Empty
         );
@@ -316,7 +320,7 @@ impl ScrollSession {
                 Effect::Exit(r) => exit = exit.or(Some(r)),
                 Effect::RunPick(kind) => follow = Some(FollowUp::Pick(kind)),
                 Effect::OpenSettings => follow = Some(FollowUp::Settings),
-                Effect::MaskAlt => {} // handled on the hook thread
+                Effect::MaskAlt => {} // handled on the input thread
             }
         }
         exit.map(|r| (r, follow))

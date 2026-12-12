@@ -37,6 +37,7 @@ use crate::model::{Element, Role};
 use crate::scroll::{Chords, ExitReason, PickKind};
 use crate::telemetry::PickTrace;
 use crate::windows::hotkey::{HotkeyAction, HotkeyConflict, Hotkeys};
+use crate::windows::input::InputThread;
 use crate::windows::overlay::{self, HintStyle, PickOverlay};
 use crate::windows::scroll::indicator::Indicator;
 use crate::windows::scroll::session::{FollowUp, ScrollSession, StartError};
@@ -51,7 +52,8 @@ use crate::{HintEngine, HintOrder};
 /// kept for the input thread of PR 3.)
 pub const WM_USER_UIA: u32 = WM_USER + 4;
 
-/// Thread message from scroll mode's hook thread and discovery worker:
+/// Thread message from scroll mode (on the input thread) and its
+/// discovery worker:
 /// effects or areas are queued.
 pub const WM_USER_SCROLL: u32 = WM_USER + 2;
 
@@ -261,6 +263,8 @@ pub struct Shell {
     tray: Option<Tray>,
     cache: SharedCache,
     uia: UiaWorker,
+    /// Keyboard and mouse hooks, installed per mode (scroll mode).
+    input: InputThread,
     overlay: PickOverlay,
     /// Trace of each pick from its hotkey to its end.
     traces: HashMap<ReqId, PickTrace>,
@@ -281,6 +285,7 @@ impl Shell {
         tray: Option<Tray>,
         cache: SharedCache,
         uia: UiaWorker,
+        input: InputThread,
     ) -> Self {
         Self {
             config,
@@ -289,6 +294,7 @@ impl Shell {
             tray,
             cache,
             uia,
+            input,
             overlay: PickOverlay::new(),
             traces: HashMap::new(),
             pending_trace: None,
@@ -601,6 +607,7 @@ impl Shell {
         // SAFETY: no preconditions.
         let main_thread = unsafe { GetCurrentThreadId() };
         match ScrollSession::start(
+            &self.input,
             chords,
             self.config.scroll.motion(),
             main_thread,

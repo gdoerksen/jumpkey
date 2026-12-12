@@ -14,7 +14,7 @@
 //! The wheel still scrolls them when the pointer is over them.
 //!
 //! Every call here can block on a slow app, so they run on a worker with
-//! its own [`UIAutomation`], never on the main or hook thread.
+//! its own [`UIAutomation`], never on the main or input thread.
 
 use uiautomation::types::{Handle, Point, TreeScope, UIProperty};
 use uiautomation::variants::Variant;

@@ -14,6 +14,51 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-12: shared input thread, scroll mode on it (roadmap step 6, PR 3)
+
+**Verdict: no change to picking or scroll mode; idle cost unchanged.**
+Scroll mode's hooks now install on one long-lived input thread instead
+of a thread started per session.
+
+- **Builds:** A = `80f2a2d` (main, PR 2b), B = PR 3
+  (`feat/step6-input`, uncommitted build). Release with `telemetry`.
+- **Command:** `pick-bench --preset baseline --scenario dense-list
+  --scenario vscode-repo --scenario terminal-split --exe-a … --exe-b …`
+  (`150823-ab-step6-pr3`): three scenarios × three patterns, 30 presses
+  per build in alternating blocks of 5.
+
+**A/B, hotkey → visible:**
+
+| Scenario / pattern | A p50 | B p50 | diff | A p95 | B p95 |
+|---|---|---|---|---|---|
+| dense-list repeat-press:300 | 27.1 | 27.3 | +0.7 % | 172.8 | 173.7 |
+| dense-list switch-then-press:2000 | 170.0 | 168.9 | −0.7 % | 177.3 | 175.2 |
+| dense-list switch-then-press:300 | 168.8 | 169.1 | +0.2 % | 174.8 | 174.0 |
+| terminal-split repeat-press:300 | 15.6 | 15.0 | −4.1 % | 29.4 | 30.5 |
+| terminal-split switch-then-press:2000 | 34.5 | 32.8 | −4.9 % | 40.3 | 41.4 |
+| terminal-split switch-then-press:300 | 28.7 | 28.3 | −1.5 % | 30.8 | 29.9 |
+| vscode-repo repeat-press:300 | 28.7 | 28.9 | +0.8 % | 77.6 | 75.5 |
+| vscode-repo switch-then-press:2000 | 72.6 | 74.6 | +2.8 % | 81.2 | 84.7 |
+| vscode-repo switch-then-press:300 | 73.9 | 74.0 | +0.1 % | 122.7 | 78.7 |
+
+- Median |difference| 0.8 %. Every row is within the gate (max(3 %,
+  2 ms)): the terminal-split rows over 3 % are 0.6 and 1.7 ms. No
+  timeouts.
+- Esc → hidden p50 8.4 vs 9.1 ms. Main-thread stall p95 30.9 vs 31.0 ms.
+- jumpkey CPU per press 36.6 vs 36.3 ms. **Idle CPU** 0.047 % vs 0.050 %
+  of one core (one 10 s sample each): the idle input thread costs
+  nothing measurable.
+
+**Hook install (`hook_install_us`, new on the `scroll` record):** 0.13–
+1.3 ms over 20 sessions in the scroll checks, under the 2 ms target.
+
+**Live checks** (`step6-pr3`, 10 repeats): every case as expected.
+New `scroll-basic` and `scroll-to-pick` pass 10/10 on both main and PR 3
+(behaviour unchanged). `scroll-basic` first failed 5/10 because the
+test box ran out of room scrolling down (jumpkey's records showed every
+key handled); the check now alternates `j` and `k` and waits for the
+page's scroll count.
+
 ## 2026-12-12: search on a worker, pick state machine (roadmap step 6, PR 2b)
 
 **Verdict: same speed, and the main thread no longer stalls on the

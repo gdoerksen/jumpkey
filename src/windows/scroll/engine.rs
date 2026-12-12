@@ -24,7 +24,7 @@
 //!   Alt is left alone: lifting it could open the app's menu bar.
 //!
 //! It has its own [`UIAutomation`] client, so a slow app never blocks the
-//! main or hook thread.
+//! main or input thread.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -66,7 +66,7 @@ const HALF_PAGE_STEPS: u32 = 6;
 const HALF_PAGE_STEP: Duration = Duration::from_millis(16);
 
 /// Which Shift / Ctrl keys are **physically** held, as seen by the hook
-/// (bits: [`MOD_LSHIFT`] …). Shared by the hook thread (writer) and the
+/// (bits: [`MOD_LSHIFT`] …). Shared by the input thread (writer) and the
 /// engine (reader).
 pub type RealMods = Arc<AtomicU8>;
 

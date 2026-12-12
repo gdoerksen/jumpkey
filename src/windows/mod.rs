@@ -12,6 +12,7 @@
 pub(crate) mod bench_labels;
 pub mod config_watcher;
 pub mod hotkey;
+pub mod input;
 pub mod ipc;
 pub mod keyboard_layout;
 pub(crate) mod label_text;
