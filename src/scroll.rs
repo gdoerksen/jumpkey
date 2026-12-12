@@ -104,6 +104,8 @@ pub enum ExitReason {
     Settings,
     /// Session locked or the desktop switched.
     Lock,
+    /// jumpkey is exiting.
+    Quit,
 }
 
 impl ExitReason {
@@ -118,6 +120,7 @@ impl ExitReason {
             Self::Pick => "pick",
             Self::Settings => "settings",
             Self::Lock => "lock",
+            Self::Quit => "quit",
         }
     }
 }

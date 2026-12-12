@@ -13,25 +13,40 @@
 //! - [`anchor`]: where the shortest labels radiate from.
 //! - [`hints`]: what the overlay draws, and the modifier the user held.
 //! - [`pick`]: the label matcher the overlay runs on each key.
+//! - [`machine`]: the pick flow as a state machine. It turns hotkeys,
+//!   input and worker replies into effects for the shell, and never
+//!   blocks.
+//! - [`driver`]: runs the machine against the shell's [`Ports`],
+//!   feeding back effects that finish at once without recursion.
+//! - [`worker`]: the loop of the thread that owns the
+//!   [`ElementSource`], so searching and acting never block the main
+//!   thread.
 //!
 //! The cache that stores search results ([`crate::cache`]) keeps the
 //! handles with the elements, so a cache hit builds an equally safe
-//! snapshot. Later step 6 PRs add the state machine and the driver
-//! that runs it.
+//! snapshot.
 
 pub mod anchor;
+pub mod driver;
 pub mod hints;
+pub mod machine;
 pub mod pick;
 #[cfg(test)]
 mod regression;
 pub mod snapshot;
 pub mod source;
+pub mod worker;
 
 pub use anchor::{hint_anchor, resolve_active_monitor};
+pub use driver::{Driver, Ports};
 pub use hints::{element_hints, Hint, PickModifier};
+pub use machine::{
+    CancelBy, Command, Effect, Event, Input, Labeler, Machine, PickEnd, PickSummary, ReqId, Request,
+};
 pub use pick::{PickKey, PickSession, PickStep};
 pub use snapshot::{number_slots, Chosen, SlotTable, Snapshot, SnapshotId};
 pub use source::{
     ActionPath, ElementSource, Outcome, PickContext, PreCheck, SearchRequest, StaleReason,
     WindowRef,
 };
+pub use worker::{serve, Job, JobTiming, Reply};
