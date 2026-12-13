@@ -27,7 +27,7 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_USER};
 
-use crate::app::keys::{Hotkey, Phase};
+use crate::app::keys::Hotkey;
 use crate::app::Input;
 use crate::app::{
     element_hints, hint_anchor, id_for_slot, serve, slot_of, ActionPath, Command, Driver, Effect,
@@ -538,6 +538,12 @@ impl Shell {
         self.pick_input = None;
         // SAFETY: no preconditions.
         let target = unsafe { ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        // An elevated target: the hook can't see its keys, so the overlay
+        // takes focus once labels show. Until then (the search) its keys,
+        // Esc included, go to the target unseen; a second Esc closes the
+        // labels once they appear. Showing an empty overlay to take focus
+        // earlier would make "visible" mean something else for these
+        // picks.
         self.activate_overlay = crate::windows::elevation::target_is_elevated(target);
         trace.overlay_activated(self.activate_overlay);
         if self.activate_overlay {
@@ -880,7 +886,7 @@ impl Ports<Handles> for Shell {
                 // Before the labels appear, so no key typed once they
                 // show reaches the app.
                 if let Some(p) = &self.pick_input {
-                    p.set_phase(Phase::Picking);
+                    p.set_picking(self.activate_overlay);
                 }
                 match self.overlay.show(hints, style, self.activate_overlay) {
                     Ok(()) => None,

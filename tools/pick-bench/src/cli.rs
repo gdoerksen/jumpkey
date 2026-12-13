@@ -25,6 +25,10 @@ pub struct Options {
     pub manual_delay_secs: u64,
     pub idle_secs: u64,
     pub hold_ms: u64,
+    /// `--focus-wait`: before Esc, wait (up to 500 ms) for jumpkey to
+    /// take focus, for builds before roadmap step 6 PR 4a that read Esc
+    /// from the focused overlay.
+    pub focus_wait: bool,
     pub label: Option<String>,
     pub machine_label: Option<String>,
     pub out: Option<PathBuf>,
@@ -87,6 +91,9 @@ TUNING:
     --hotkey <chord>        Element-picker chord (default: from bench/config/<scope>.toml)
     --idle-secs <n>         Idle measurement after jumpkey starts (default 10, 0 = off)
     --hold-ms <n>           Keep the overlay open this long before Esc (default 0)
+    --focus-wait            Before Esc, wait up to 500 ms for jumpkey to take focus. Needed
+                            for builds older than roadmap step 6 PR 4a, which read Esc
+                            from the focused overlay (newer builds read it from a hook)
     --monitor <n|primary>   Monitor to place target windows on (default primary). The
                             scenario rect is relative to that monitor's top-left corner.
                             Monitor numbers are printed at the start of each run.
@@ -121,6 +128,7 @@ pub fn parse() -> Result<Option<Options>> {
         manual_delay_secs: 5,
         idle_secs: 10,
         hold_ms: 0,
+        focus_wait: false,
         label: None,
         machine_label: None,
         out: None,
@@ -173,6 +181,7 @@ pub fn parse() -> Result<Option<Options>> {
             "--hotkey" => o.hotkey = Some(val()?),
             "--idle-secs" => o.idle_secs = val()?.parse()?,
             "--hold-ms" => o.hold_ms = val()?.parse()?,
+            "--focus-wait" => o.focus_wait = true,
             "--keep-open" => o.keep_open = true,
             "--press-during-startup" => o.press_during_startup = true,
             "--monitor" => o.monitor = Some(val()?),

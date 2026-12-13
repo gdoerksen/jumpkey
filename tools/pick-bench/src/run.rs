@@ -263,6 +263,7 @@ pub fn run(opts: Options) -> Result<()> {
         block_size: opts.block_size,
         hotkey: hotkey_text.clone(),
         hold_ms: opts.hold_ms,
+        focus_wait: opts.focus_wait,
         machine,
         warnings,
         finished_local: None,
@@ -493,6 +494,7 @@ fn run_block(
                 ctx.opts.hold_ms,
                 false,
                 0,
+                ctx.opts.focus_wait,
             )?;
             if let Some(v) = press.visible_qpc {
                 break (press, v);
@@ -591,6 +593,7 @@ fn run_block(
                 ctx.opts.hold_ms,
                 ctx.opts.probe,
                 target.hwnd,
+                ctx.opts.focus_wait,
             )?;
 
             let jk_after = jk.proc.cycles();
@@ -694,6 +697,29 @@ pub(crate) fn dismiss_leftover_overlay(jk: &mut Jumpkey) -> Result<()> {
 /// How long after the overlay appears the foreground is sampled before
 /// Esc: long enough to see a build whose overlay takes focus do so.
 const FOREGROUND_SAMPLE: Duration = Duration::from_millis(20);
+/// With `--focus-wait`, the longest Esc waits for jumpkey to take focus.
+const FOCUS_WAIT: Duration = Duration::from_millis(500);
+
+/// Watches the foreground while the overlay shows.
+struct ForegroundWatch {
+    target: isize,
+    pid: u32,
+    kept: bool,
+    jumpkey_qpc: Option<i64>,
+}
+
+impl ForegroundWatch {
+    /// One sample; true once jumpkey has taken the foreground.
+    fn sample(&mut self) -> bool {
+        let fg = window::foreground();
+        self.kept &= fg == self.target;
+        if self.jumpkey_qpc.is_none() && fg != 0 && window::window_pid(window::hwnd(fg)) == self.pid
+        {
+            self.jumpkey_qpc = Some(qpc());
+        }
+        self.jumpkey_qpc.is_some()
+    }
+}
 
 /// Press the hotkey, wait for a jumpkey window to appear, dismiss it
 /// with Esc and wait for it to disappear. `target` (0 = none) is the
@@ -705,6 +731,7 @@ fn press_and_dismiss(
     hold_ms: u64,
     probe: bool,
     target: isize,
+    focus_wait: bool,
 ) -> Result<Press> {
     events::clear();
     let probe = if probe { Probe::start(jk.pid()) } else { None };
@@ -730,20 +757,29 @@ fn press_and_dismiss(
 
     // jumpkey reads keys through its keyboard hook (roadmap step 6), so
     // Esc can go at once whoever has the focus. Sample the foreground
-    // briefly first: a build whose overlay takes focus does so here.
-    let pid = jk.pid();
-    let mut foreground_qpc = None;
-    let mut kept = window::foreground() == target;
-    pump_until_every(FOREGROUND_SAMPLE, Duration::from_millis(2), || {
-        let fg = window::foreground();
-        kept &= fg == target;
-        if foreground_qpc.is_none() && fg != 0 && window::window_pid(window::hwnd(fg)) == pid {
-            foreground_qpc = Some(qpc());
-        }
-        false
-    });
+    // briefly first (a build whose overlay takes focus does so here),
+    // and through any hold. Older builds read Esc from the focused
+    // overlay: `--focus-wait` waits for that, as pick-bench used to.
+    let mut watch = ForegroundWatch {
+        target,
+        pid: jk.pid(),
+        kept: window::foreground() == target,
+        jumpkey_qpc: None,
+    };
+    let poll = Duration::from_millis(2);
+    if focus_wait {
+        pump_until_every(FOCUS_WAIT, poll, || watch.sample());
+    } else {
+        pump_until_every(FOREGROUND_SAMPLE, poll, || {
+            watch.sample();
+            false
+        });
+    }
     if hold_ms > 0 {
-        pump_sleep(Duration::from_millis(hold_ms));
+        pump_until_every(Duration::from_millis(hold_ms), poll, || {
+            watch.sample();
+            false
+        });
     }
 
     let mut esc_qpc = qpc();
@@ -755,12 +791,12 @@ fn press_and_dismiss(
         input::tap_escape()?;
         hidden = jk.watcher.wait_hide(shown.hwnd, HIDE_TIMEOUT);
     }
-    kept &= window::foreground() == target;
+    watch.sample();
     Ok(Press {
         sent_qpc,
         visible_qpc: Some(shown.qpc),
-        foreground_qpc,
-        foreground_kept: (target != 0).then_some(kept),
+        foreground_qpc: watch.jumpkey_qpc,
+        foreground_kept: (target != 0).then_some(watch.kept),
         esc_qpc: Some(esc_qpc),
         hidden_qpc: hidden.map(|h| h.qpc),
         probe: probe.map(Probe::finish),

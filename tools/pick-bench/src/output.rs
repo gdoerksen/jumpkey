@@ -31,6 +31,8 @@ pub struct Manifest {
     pub block_size: usize,
     pub hotkey: String,
     pub hold_ms: u64,
+    /// `--focus-wait` was on (Esc waited for jumpkey to take focus).
+    pub focus_wait: bool,
     pub machine: Machine,
     pub warnings: Vec<String>,
     /// Filled in at the end of the run.

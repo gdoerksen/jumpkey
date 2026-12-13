@@ -897,8 +897,9 @@ fn switch_picker(rig: &mut Rig, rep: usize) -> CaseResult {
 
 /// The window hotkey while the element picker's labels show switches to
 /// the window picker, then a window label brings that window to the
-/// front. jumpkey's hook takes that hotkey (no `WM_HOTKEY`) and the
-/// label keys, so this checks Windows still lets it set the foreground.
+/// front. The overlay never took focus and the hook swallows the label
+/// keys, so Windows allows it only because the window hotkey reached
+/// jumpkey as `WM_HOTKEY` (the hook passes that one hotkey on).
 fn switch_to_window_pick(rig: &mut Rig) -> CaseResult {
     ready_page(rig)?;
     let want = rig.neutral.hwnd();

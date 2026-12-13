@@ -87,10 +87,18 @@ pub struct PickHook {
 }
 
 impl PickHook {
-    /// Searching or labels showing. Set [`Phase::Picking`] **before**
-    /// showing the labels.
-    pub fn set_phase(&self, phase: Phase) {
-        self.phase.store(phase_code(phase), Ordering::Release);
+    /// Labels are about to show: call **before** showing them, so no
+    /// key typed once they show reaches the app. `activated`: the
+    /// overlay takes focus (an elevated target), so focus moving to any
+    /// other window, the target included, cancels the pick (the hook
+    /// can't see the target's keys, so labels would be stuck).
+    pub fn set_picking(&self, activated: bool) {
+        let code = if activated {
+            PICKING_ACTIVATED
+        } else {
+            PICKING
+        };
+        self.phase.store(code, Ordering::Release);
     }
 
     /// Events posted since the last call, in order, each with the QPC
@@ -116,12 +124,9 @@ impl Drop for PickHook {
     }
 }
 
-fn phase_code(p: Phase) -> u8 {
-    match p {
-        Phase::Searching => 0,
-        Phase::Picking => 1,
-    }
-}
+/// Phase codes: 0 searching (the initial value), then one of these.
+const PICKING: u8 = 1;
+const PICKING_ACTIVATED: u8 = 2;
 
 /// What the input thread needs to build a [`PickState`].
 pub(super) struct Setup {
@@ -210,9 +215,14 @@ pub(super) struct PickState {
 impl PickState {
     fn phase(&self) -> Phase {
         match self.phase.load(Ordering::Acquire) {
-            1 => Phase::Picking,
+            PICKING | PICKING_ACTIVATED => Phase::Picking,
             _ => Phase::Searching,
         }
+    }
+
+    /// Labels show on an overlay that took focus.
+    fn activated(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == PICKING_ACTIVATED
     }
 
     fn post(&mut self, e: PickEvent) {
@@ -307,8 +317,10 @@ impl PickState {
     }
 
     /// `hwnd` came to the front (jumpkey's own windows don't report).
+    /// Once an activated overlay holds the focus, any other window
+    /// coming to the front cancels, even the target.
     pub(super) fn on_foreground(&mut self, hwnd: HWND) {
-        if !same_top_level(hwnd, self.foreground) {
+        if self.activated() || !same_top_level(hwnd, self.foreground) {
             self.post(PickEvent::Cancel(CancelBy::FocusLost));
         }
     }
