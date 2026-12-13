@@ -429,6 +429,7 @@ mod schema_tests {
             keys: 1,
             backspaces: 0,
             modifier: element.then_some(PickModifier::None),
+            researches: 0,
         });
     }
 

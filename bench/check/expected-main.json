@@ -17,5 +17,7 @@
   "lone-alt": "pass",
   "menu-win32": "pass",
   "scroll-basic": "pass",
-  "scroll-to-pick": "pass"
+  "scroll-to-pick": "pass",
+  "precheck-moved": "pass",
+  "precheck-fresh-moved": "pass"
 }

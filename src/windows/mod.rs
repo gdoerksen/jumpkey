@@ -64,9 +64,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursorPos, SMTO_ABORTIFHUNG, WM_GETOBJECT,
 };
 
+use crate::app::source::{move_tolerance, still_there};
 use crate::app::{
     number_slots, ActionPath, Chosen, ElementSource, Outcome, PickContext, PreCheck, SearchRequest,
-    SlotTable, Snapshot, WindowRef,
+    SlotTable, Snapshot, StaleReason, WindowRef,
 };
 use crate::cache::{get_or_walk, with_cache, CacheManager, CacheUse, Cacheable, Origin, WindowKey};
 use crate::config::ScopeMode;
@@ -533,6 +534,11 @@ impl WindowsBackend {
             collected = tracing::field::Empty
         )
         .entered();
+        // A re-search after the picked element went stale: the cache
+        // would hand back the same elements, so walk every window again.
+        if req.fresh {
+            with_cache(&self.cache, |c| c.invalidate_origin(Origin::Hotkey));
+        }
         let target = req.ctx.target.map(hwnd_of).unwrap_or_default();
         let result = match req.scope {
             ScopeMode::ActiveWindow => self.search_target(req.ctx.target),
@@ -881,22 +887,93 @@ impl ElementSource for WindowsBackend {
         self.search_scope(req)
     }
 
-    /// `PreCheck::Verify` is not implemented yet (roadmap step 6, PR 5)
-    /// and acts like `Skip`; nothing asks for it before then.
-    fn perform(&self, chosen: &Chosen<UiaHandle>, action: &Action, _check: PreCheck) -> Outcome {
+    /// With a [`PreCheck`], first re-reads where the element is (one
+    /// cross-process call) and compares it with where its label was
+    /// drawn, allowing [`move_tolerance`] for the monitor's scaling.
+    fn perform(&self, chosen: &Chosen<UiaHandle>, action: &Action, check: PreCheck) -> Outcome {
         let id = chosen.element().id;
         let Some(el) = chosen.handle().get(chosen.slot()) else {
             return Outcome::Failed(format!("unknown element id {id:?}"));
         };
-        match perform_on(el, id, action) {
+        let now = if check == PreCheck::Skip {
+            tel_record_current!("precheck", "skipped");
+            None
+        } else {
+            let drawn = chosen.element().bounds;
+            let now = live_bounds(el);
+            let verdict = still_there(drawn, now, move_tolerance(dpi_at(drawn)));
+            match verdict {
+                Ok(()) => {
+                    tel_record_current!("precheck", "ok");
+                }
+                // Labels from a fresh search: still the element picked.
+                Err(StaleReason::Moved) if check == PreCheck::Exists => {
+                    tel_record_current!("precheck", "moved");
+                    tracing::debug!(?id, "picked element moved; acting on it");
+                }
+                Err(reason) => {
+                    tel_record_current!("precheck", reason.as_str());
+                    tracing::info!(?id, ?reason, ?check, "picked element is stale; not acting");
+                    return Outcome::Stale(reason);
+                }
+            }
+            now
+        };
+        match perform_on(el, id, action, now) {
             Ok(path) => Outcome::Done(path),
             Err(e) => Outcome::failed(&e),
         }
     }
 }
 
-/// Carry out `action` on `el` and report how.
-fn perform_on(el: &UIElement, id: ElementId, action: &Action) -> anyhow::Result<ActionPath> {
+/// Where `el` is now, read live from the app; `None` if it can't be
+/// read (most often: the element no longer exists).
+fn live_bounds(el: &UIElement) -> Option<Bounds> {
+    match el.get_bounding_rectangle() {
+        Ok(r) => Some(Bounds {
+            x: r.get_left(),
+            y: r.get_top(),
+            width: r.get_width(),
+            height: r.get_height(),
+        }),
+        Err(e) => {
+            tracing::debug!(error = %e, "reading the picked element's bounds failed");
+            None
+        }
+    }
+}
+
+/// The effective DPI of the monitor showing most of `b` (96 if it can't
+/// be read).
+fn dpi_at(b: Bounds) -> u32 {
+    use windows::Win32::Graphics::Gdi::MonitorFromRect;
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let rect = RECT {
+        left: b.x,
+        top: b.y,
+        right: b.x.saturating_add(b.width.max(1)),
+        bottom: b.y.saturating_add(b.height.max(1)),
+    };
+    // SAFETY: `rect` is a valid RECT for the call's duration.
+    let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+    let (mut x, mut y) = (0u32, 0u32);
+    // SAFETY: `monitor` came from MonitorFromRect (never null with
+    // DEFAULTTONEAREST); the out-pointers are live locals.
+    match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) } {
+        Ok(()) if x > 0 => x,
+        _ => 96,
+    }
+}
+
+/// Carry out `action` on `el` and report how. `known`: where the
+/// pre-check just read the element to be, so a synthesized click
+/// doesn't read it again.
+fn perform_on(
+    el: &UIElement,
+    id: ElementId,
+    action: &Action,
+    known: Option<Bounds>,
+) -> anyhow::Result<ActionPath> {
     Ok(match action {
         // Invoke goes through the UIA pattern cascade — no cursor warp,
         // works on virtualized / off-screen items, respects the app's
@@ -925,11 +1002,13 @@ fn perform_on(el: &UIElement, id: ElementId, action: &Action) -> anyhow::Result<
         // UIA patterns — so we synthesize real input. See `click_at`
         // for the SendInput details.
         Action::RightClick => {
-            click_at(el, MouseButton::Right, 1).context("synthesizing right-click failed")?;
+            click_at(el, known, MouseButton::Right, 1)
+                .context("synthesizing right-click failed")?;
             ActionPath::Pointer
         }
         Action::DoubleClick => {
-            click_at(el, MouseButton::Left, 2).context("synthesizing double-click failed")?;
+            click_at(el, known, MouseButton::Left, 2)
+                .context("synthesizing double-click failed")?;
             ActionPath::Pointer
         }
         Action::Focus => {
@@ -1367,16 +1446,22 @@ impl MouseButton {
 /// menus and double-click handlers are dispatched based on the cursor
 /// position at the moment the button event fires, not on the HWND
 /// under the keyboard focus.
-fn click_at(el: &UIElement, button: MouseButton, count: u8) -> anyhow::Result<()> {
-    let bounds = el
-        .get_bounding_rectangle()
-        .context("reading element bounds for synthesized click")?;
+fn click_at(
+    el: &UIElement,
+    known: Option<Bounds>,
+    button: MouseButton,
+    count: u8,
+) -> anyhow::Result<()> {
+    let bounds = match known {
+        Some(b) => b,
+        None => live_bounds(el).context("reading element bounds for synthesized click")?,
+    };
     // Element centre in physical pixels. `SetCursorPos` takes physical
     // pixels too thanks to PerMonitorV2 DPI awareness (set in
     // `Self::with_shared_cache`), so the two coordinate systems already
     // line up.
-    let cx = bounds.get_left() + bounds.get_width() / 2;
-    let cy = bounds.get_top() + bounds.get_height() / 2;
+    let cx = bounds.x + bounds.width / 2;
+    let cy = bounds.y + bounds.height / 2;
 
     unsafe {
         SetCursorPos(cx, cy).context("SetCursorPos failed")?;

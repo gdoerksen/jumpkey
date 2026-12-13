@@ -450,6 +450,7 @@ impl Shell {
         let mut search = SearchRequest {
             scope: self.runtime.scope_mode,
             ctx: PickContext::default(),
+            fresh: false,
         };
         if driver.machine().live_kind() == Some(kind) {
             // Closes the pick that's showing: no trace, no context.
@@ -527,14 +528,17 @@ impl Shell {
     }
 
     fn begin_search(&mut self, req: Request) -> Option<Event<Handles>> {
-        let trace = self.pending_trace.take().unwrap_or_else(|| {
-            let name = match req.kind {
-                PickKind::Element => "element",
-                PickKind::Window => "window",
-            };
-            PickTrace::begin(name, &req.search.scope)
+        // A re-search (the picked element was stale) continues its
+        // pick's trace; a new pick takes the one `command_for` began.
+        let trace = self.traces.entry(req.id).or_insert_with(|| {
+            self.pending_trace.take().unwrap_or_else(|| {
+                let name = match req.kind {
+                    PickKind::Element => "element",
+                    PickKind::Window => "window",
+                };
+                PickTrace::begin(name, &req.search.scope)
+            })
         });
-        let trace = self.traces.entry(req.id).or_insert(trace);
         let _e = trace.enter();
         // An element search starts first, so the worker walks while the
         // hooks go in; labels can't show before the hook does, since the
@@ -552,7 +556,8 @@ impl Shell {
         // searching; every key once labels show).
         self.pick_input = None;
         // The window the pick is for: the one captured in the context
-        // (element picks, and a window pick replacing a pick on an
+        // (element picks, so a re-search watches the same window as the
+        // first search; and a window pick replacing a pick on an
         // activated overlay); else the foreground window now.
         let target = match req.search.ctx.target {
             Some(w) => crate::windows::hwnd_of(w),
@@ -613,11 +618,18 @@ impl Shell {
         req: ReqId,
         chosen: crate::app::Chosen<Handles>,
         action: crate::action::Action,
+        check: PreCheck,
     ) -> Option<Event<Handles>> {
         let trace = self.traces.get(&req);
         let _e = trace.map(PickTrace::enter);
         if let Handles::Windows(list) = chosen.handle() {
             let outcome = match list.get(chosen.slot()) {
+                // The window closed while its label showed. (A window
+                // that moved is still the one picked.)
+                Some(w) if check != PreCheck::Skip && !window_picker::exists(w.hwnd) => {
+                    tracing::info!("picked window is gone; not focusing");
+                    Outcome::Stale(crate::app::StaleReason::Gone)
+                }
                 Some(w) => {
                     tracing::info!("window selected — focusing");
                     match window_picker::focus(w.hwnd) {
@@ -646,7 +658,7 @@ impl Shell {
             .unwrap_or_else(tracing::Span::none);
         if self
             .uia
-            .send(Job::perform(req, chosen, action, PreCheck::Skip, span))
+            .send(Job::perform(req, chosen, action, check, span))
         {
             None
         } else {
@@ -666,8 +678,29 @@ impl Shell {
             let _e = trace.as_ref().map(PickTrace::enter);
             match &summary.end {
                 PickEnd::Done(Outcome::Done(path)) => tracing::info!(?path, "pick done"),
+                PickEnd::Done(Outcome::Stale(reason)) if summary.gave_up_stale() => {
+                    tracing::warn!(
+                        ?reason,
+                        researches = summary.researches,
+                        "picked element kept changing; gave up"
+                    );
+                    let what = match summary.kind {
+                        PickKind::Element => "The element",
+                        PickKind::Window => "The window",
+                    };
+                    notification::info(
+                        "jumpkey",
+                        &format!(
+                            "{what} you picked kept moving or disappearing, so nothing was \
+                             done. Try again once the page has settled."
+                        ),
+                    );
+                }
                 PickEnd::Done(Outcome::Stale(reason)) => {
-                    tracing::warn!(?reason, "picked element was gone")
+                    tracing::info!(
+                        ?reason,
+                        "picked element was stale; not searching again, something else started"
+                    )
                 }
                 PickEnd::Done(Outcome::Failed(error)) => tracing::warn!(%error, "perform failed"),
                 PickEnd::Cancelled(by) => tracing::info!(by = by.as_str(), "pick cancelled"),
@@ -941,8 +974,9 @@ impl Ports<Handles> for Shell {
                 req,
                 chosen,
                 action,
+                check,
                 ..
-            } => self.perform(req, chosen, action),
+            } => self.perform(req, chosen, action, check),
             Effect::StartScroll => self.start_scroll(),
             Effect::StopScroll(reason) => {
                 self.stop_scroll(reason);

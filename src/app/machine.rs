@@ -30,6 +30,12 @@
 //!   the search runs.
 //! - Matching, the modifier rules and the label order are unchanged
 //!   (see [`PickSession`], [`PickModifier`]).
+//! - **The action checks first** (issue #22, roadmap step 6 PR 5): if
+//!   the element is gone, or has moved and its labels came from the
+//!   cache, nothing is done and the pick searches again (no cache) and
+//!   shows fresh labels, at most [`MAX_RESEARCHES`] times. A moved
+//!   element whose labels came from a search for this pick is acted on:
+//!   it's still the element the user picked.
 
 use std::collections::HashMap;
 
@@ -39,7 +45,11 @@ use crate::scroll::{ExitReason, PickKind};
 use super::hints::{Hint, PickModifier};
 use super::pick::{PickKey, PickSession, PickStep};
 use super::snapshot::{Chosen, Snapshot};
-use super::source::{Outcome, SearchRequest};
+use super::source::{Outcome, PreCheck, SearchRequest};
+
+/// How many times a pick searches again after its element went stale
+/// before it gives up (owner, 2026-11-22).
+pub const MAX_RESEARCHES: u32 = 2;
 
 /// One pick, from its hotkey to its end. Every reply names the request
 /// it answers.
@@ -56,6 +66,9 @@ pub struct Request {
     /// What to search, and where the user was when the hotkey arrived.
     /// For window picks only the context matters.
     pub search: SearchRequest,
+    /// Searches run again because the picked element went stale (0 for
+    /// the hotkey's own search).
+    pub researches: u32,
 }
 
 /// Something the user asked jumpkey to do (a hotkey, the tray, or the
@@ -212,6 +225,8 @@ pub enum Effect<H> {
         chosen: Chosen<H>,
         /// What to do with it.
         action: Action,
+        /// What to check before acting.
+        check: PreCheck,
     },
     /// Start a scroll mode session.
     StartScroll,
@@ -272,6 +287,8 @@ pub struct PickSummary {
     pub backspaces: u32,
     /// The modifier on the completing key (element picks that acted).
     pub modifier: Option<PickModifier>,
+    /// Searches run again after the picked element went stale.
+    pub researches: u32,
 }
 
 impl PickSummary {
@@ -285,7 +302,14 @@ impl PickSummary {
             keys: 0,
             backspaces: 0,
             modifier: None,
+            researches: req.researches,
         }
+    }
+
+    /// The element was stale on the last search the pick may run: the
+    /// user is told, since nothing happened.
+    pub fn gave_up_stale(&self) -> bool {
+        matches!(self.end, PickEnd::Done(Outcome::Stale(_))) && self.researches >= MAX_RESEARCHES
     }
 }
 
@@ -359,6 +383,9 @@ pub struct Machine<H> {
     next_id: u64,
     /// Picks whose action is running, ended when its reply arrives.
     acting: HashMap<ReqId, Running>,
+    /// Keys and backspaces typed before a re-search, added to the
+    /// labels typed after it.
+    carried: Option<(ReqId, u32, u32)>,
 }
 
 impl<H> Default for Machine<H> {
@@ -374,6 +401,7 @@ impl<H> Machine<H> {
             state: State::Idle,
             next_id: 1,
             acting: HashMap::new(),
+            carried: None,
         }
     }
 
@@ -480,6 +508,7 @@ impl<H> Machine<H> {
                     id: ReqId(self.next_id),
                     kind,
                     search,
+                    researches: 0,
                 };
                 self.next_id += 1;
                 self.state = State::Searching(req);
@@ -507,9 +536,31 @@ impl<H> Machine<H> {
     }
 
     /// End the searching or picking pick, hiding its labels if shown.
+    /// The summary of a pick that ends while searching, with the keys
+    /// typed before a re-search.
+    fn searching_summary(&mut self, req: &Request, end: PickEnd) -> PickSummary {
+        let (keys, backspaces) = self.take_carried(req.id);
+        PickSummary {
+            keys,
+            backspaces,
+            ..PickSummary::new(req, end)
+        }
+    }
+
+    /// Keys and backspaces typed before `req`'s re-search (0 if none).
+    fn take_carried(&mut self, req: ReqId) -> (u32, u32) {
+        match self.carried.take() {
+            Some((id, keys, backspaces)) if id == req => (keys, backspaces),
+            _ => (0, 0),
+        }
+    }
+
     fn end_live(&mut self, end: PickEnd, out: &mut Vec<Effect<H>>) {
         match std::mem::replace(&mut self.state, State::Idle) {
-            State::Searching(req) => out.push(Effect::EndPick(PickSummary::new(&req, end))),
+            State::Searching(req) => {
+                let summary = self.searching_summary(&req, end);
+                out.push(Effect::EndPick(summary));
+            }
             State::Picking(p) => {
                 out.push(Effect::HideLabels { req: p.req.id });
                 out.push(Effect::EndPick(p.summary(end)));
@@ -559,10 +610,15 @@ impl<H> Machine<H> {
             return;
         };
         out.push(Effect::HideLabels { req: p.req.id });
-        let (action, modifier) = match p.req.kind {
-            PickKind::Element => (modifier.element_action(), Some(modifier)),
-            // Focusing a window has no double- or right-click variant.
-            PickKind::Window => (Action::Focus, None),
+        let (action, modifier, check) = match p.req.kind {
+            PickKind::Element => (
+                modifier.element_action(),
+                Some(modifier),
+                PreCheck::for_labels(p.snapshot.from_cache()),
+            ),
+            // Focusing a window has no double- or right-click variant,
+            // and a window that moved is still the window picked.
+            PickKind::Window => (Action::Focus, None, PreCheck::Exists),
         };
         let running = Running {
             req: p.req,
@@ -582,6 +638,7 @@ impl<H> Machine<H> {
                     kind: req.kind,
                     chosen,
                     action,
+                    check,
                 });
             }
             None => out.push(Effect::EndPick(
@@ -603,20 +660,23 @@ impl<H> Machine<H> {
             _ => return,
         };
         self.state = State::Idle;
+        let (keys, backspaces) = self.take_carried(req);
+        let base = |end| PickSummary {
+            keys,
+            backspaces,
+            ..PickSummary::new(&request, end)
+        };
         let mut snapshot = match result {
             Ok(s) => s,
             Err(error) => {
-                out.push(Effect::EndPick(PickSummary::new(
-                    &request,
-                    PickEnd::Failed(error),
-                )));
+                out.push(Effect::EndPick(base(PickEnd::Failed(error))));
                 return;
             }
         };
         if snapshot.is_empty() {
             out.push(Effect::EndPick(PickSummary {
                 from_cache: snapshot.from_cache(),
-                ..PickSummary::new(&request, PickEnd::Empty)
+                ..base(PickEnd::Empty)
             }));
             return;
         }
@@ -626,7 +686,7 @@ impl<H> Machine<H> {
             out.push(Effect::EndPick(PickSummary {
                 count: snapshot.len(),
                 from_cache: snapshot.from_cache(),
-                ..PickSummary::new(&request, PickEnd::Failed(error))
+                ..base(PickEnd::Failed(error))
             }));
             return;
         }
@@ -640,18 +700,39 @@ impl<H> Machine<H> {
             req: request,
             snapshot,
             session,
-            keys: 0,
-            backspaces: 0,
+            keys,
+            backspaces,
         }));
     }
 
     fn action_done(&mut self, req: ReqId, outcome: Outcome, out: &mut Vec<Effect<H>>) {
-        if let Some(running) = self.acting.remove(&req) {
-            out.push(Effect::EndPick(running.end(PickEnd::Done(outcome))));
-        }
-        if matches!(self.state, State::Acting(r) if r == req) {
+        let current = matches!(self.state, State::Acting(r) if r == req);
+        if current {
             self.state = State::Idle;
         }
+        let Some(running) = self.acting.remove(&req) else {
+            return;
+        };
+        // Stale: search again and show fresh labels, unless the user has
+        // moved on (another pick started) or the pick is out of tries.
+        if matches!(outcome, Outcome::Stale(_))
+            && current
+            && running.req.researches < MAX_RESEARCHES
+        {
+            let again = Request {
+                search: SearchRequest {
+                    fresh: true,
+                    ..running.req.search
+                },
+                researches: running.req.researches + 1,
+                ..running.req
+            };
+            self.carried = Some((again.id, running.keys, running.backspaces));
+            self.state = State::Searching(again);
+            out.push(Effect::BeginSearch(again));
+            return;
+        }
+        out.push(Effect::EndPick(running.end(PickEnd::Done(outcome))));
     }
 }
 
@@ -662,7 +743,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::app::hints::element_hints;
     use crate::app::snapshot::{id_for_slot, slot_of};
-    use crate::app::source::{ActionPath, PickContext};
+    use crate::app::source::{ActionPath, PickContext, StaleReason};
     use crate::config::ScopeMode;
     use crate::model::{Bounds, Element, Role};
 
@@ -723,6 +804,7 @@ pub(crate) mod tests {
             search: SearchRequest {
                 scope: ScopeMode::ActiveWindow,
                 ctx: PickContext::default(),
+                fresh: false,
             },
         }
     }
@@ -823,6 +905,35 @@ pub(crate) mod tests {
                 req: ReqId(req),
                 result: Ok(snapshot(names)),
             })
+        }
+
+        pub(crate) fn stale(&mut self, req: u64, reason: StaleReason) -> Vec<String> {
+            self.send(Event::ActionDone {
+                req: ReqId(req),
+                outcome: Outcome::Stale(reason),
+            })
+        }
+
+        /// The request of the last `BeginSearch`.
+        pub(crate) fn searched(&self) -> Request {
+            self.last
+                .iter()
+                .find_map(|e| match e {
+                    Effect::BeginSearch(r) => Some(*r),
+                    _ => None,
+                })
+                .expect("a BeginSearch effect")
+        }
+
+        /// The check of the last `Perform`.
+        pub(crate) fn check(&self) -> PreCheck {
+            self.last
+                .iter()
+                .find_map(|e| match e {
+                    Effect::Perform { check, .. } => Some(*check),
+                    _ => None,
+                })
+                .expect("a Perform effect")
         }
 
         pub(crate) fn done(&mut self, req: u64) -> Vec<String> {
@@ -1086,6 +1197,123 @@ pub(crate) mod tests {
         assert!(r.done(7).is_empty());
     }
 
+    fn cached(names: &[&'static str]) -> Snapshot<Names> {
+        let s = snapshot(names);
+        let (elements, handle) = (s.elements().to_vec(), s.handle().clone());
+        Snapshot::new(elements, handle, true)
+    }
+
+    #[test]
+    fn the_check_depends_on_where_the_labels_came_from() {
+        let mut r = Rig::new();
+        r.pick(PickKind::Element);
+        r.found(1, &["x"]);
+        r.input(key('a'));
+        assert_eq!(r.check(), PreCheck::Exists, "fresh labels: only existence");
+        r.done(1);
+
+        r.pick(PickKind::Element);
+        r.send(Event::SearchDone {
+            req: ReqId(2),
+            result: Ok(cached(&["x"])),
+        });
+        r.input(key('a'));
+        assert_eq!(r.check(), PreCheck::InPlace, "cached labels: position too");
+        r.done(2);
+
+        r.pick(PickKind::Window);
+        r.found(3, &["w"]);
+        r.input(key('a'));
+        assert_eq!(
+            r.check(),
+            PreCheck::Exists,
+            "a moved window is the same window"
+        );
+    }
+
+    #[test]
+    fn a_stale_element_searches_again_without_the_cache() {
+        let mut r = Rig::new();
+        r.pick(PickKind::Element);
+        r.found(1, &["x", "y"]);
+        r.input(key('a'));
+        assert_eq!(r.stale(1, StaleReason::Gone), ["search#1 Element"]);
+        let again = r.searched();
+        assert_eq!(again.researches, 1);
+        assert!(
+            again.search.fresh,
+            "the cache would serve the same elements"
+        );
+        assert_eq!(r.m.state_name(), "searching");
+        assert_eq!(r.m.live_request(), Some(ReqId(1)));
+        // Fresh labels; typing again acts.
+        assert_eq!(r.found(1, &["x", "y"]), ["show#1 a,b"]);
+        assert_eq!(r.input(key('b')), ["hide#1", "perform#1 x Invoke"]);
+        assert_eq!(r.done(1), ["end#1 picked"]);
+        let s = r.summary();
+        assert_eq!(s.researches, 1);
+        assert_eq!(s.keys, 2, "keys typed before the re-search count too");
+        assert!(!s.gave_up_stale());
+    }
+
+    #[test]
+    fn a_pick_gives_up_after_two_researches() {
+        let mut r = Rig::new();
+        r.pick(PickKind::Element);
+        for n in 0..MAX_RESEARCHES {
+            r.found(1, &["x"]);
+            r.input(key('a'));
+            assert_eq!(
+                r.stale(1, StaleReason::Moved),
+                ["search#1 Element"],
+                "try {n}"
+            );
+        }
+        r.found(1, &["x"]);
+        r.input(key('a'));
+        assert_eq!(r.stale(1, StaleReason::Moved), ["end#1 picked"]);
+        let s = r.summary();
+        assert_eq!(s.end, PickEnd::Done(Outcome::Stale(StaleReason::Moved)));
+        assert_eq!(s.researches, MAX_RESEARCHES);
+        assert!(s.gave_up_stale(), "the user is told");
+        assert_eq!(r.m.state_name(), "idle");
+    }
+
+    #[test]
+    fn a_research_can_be_cancelled_like_any_search() {
+        let mut r = Rig::new();
+        r.pick(PickKind::Element);
+        r.found(1, &["x"]);
+        r.input(key('a'));
+        r.stale(1, StaleReason::Gone);
+        assert_eq!(r.input(ESC), ["end#1 cancelled esc"]);
+        assert_eq!(r.summary().researches, 1);
+        assert_eq!(r.summary().keys, 1);
+        // Its late reply is dropped.
+        assert!(r.found(1, &["x"]).is_empty());
+
+        r.pick(PickKind::Element);
+        r.found(2, &["x"]);
+        r.input(key('a'));
+        r.stale(2, StaleReason::Gone);
+        assert_eq!(r.pick(PickKind::Element), ["end#2 cancelled hotkey"]);
+    }
+
+    #[test]
+    fn a_stale_reply_after_the_user_moved_on_just_ends_its_pick() {
+        let mut r = Rig::new();
+        r.pick(PickKind::Element);
+        r.found(1, &["x"]);
+        r.input(key('a'));
+        r.pick(PickKind::Element);
+        assert_eq!(r.stale(1, StaleReason::Gone), ["end#1 picked"]);
+        assert!(
+            !r.summary().gave_up_stale(),
+            "no message for a pick left behind"
+        );
+        assert_eq!(r.m.live_request(), Some(ReqId(2)), "the new pick goes on");
+    }
+
     #[test]
     fn a_failed_action_is_reported() {
         let mut r = Rig::new();
@@ -1249,7 +1477,9 @@ pub(crate) mod tests {
                 search: SearchRequest {
                     scope: ScopeMode::ActiveWindow,
                     ctx: PickContext::default(),
+                    fresh: false,
                 },
+                researches: 0,
             },
             &mut s,
         );
@@ -1290,6 +1520,12 @@ pub(crate) mod tests {
             begun: HashSet<u64>,
             shown: HashSet<u64>,
             performed: HashSet<u64>,
+            /// Actions sent per pick (more than one after a re-search).
+            actions: HashMap<u64, u32>,
+            /// Re-searches seen.
+            researches: usize,
+            /// Label sets shown.
+            shows: usize,
             ended: HashMap<u64, u32>,
             searches_out: Vec<u64>,
             actions_out: Vec<u64>,
@@ -1303,6 +1539,20 @@ pub(crate) mod tests {
             fn record(&mut self, effects: &[Effect<Names>]) {
                 for e in effects {
                     match e {
+                        Effect::BeginSearch(r) if r.researches > 0 => {
+                            // A re-search: same pick, after its action
+                            // found the element stale; it is live again
+                            // and needs fresh labels before acting.
+                            assert!(r.search.fresh, "a re-search skips the cache");
+                            assert!(r.researches <= MAX_RESEARCHES);
+                            assert!(
+                                self.performed.remove(&r.id.0),
+                                "re-search#{} after an action",
+                                r.id.0
+                            );
+                            self.researches += 1;
+                            self.searches_out.push(r.id.0);
+                        }
                         Effect::BeginSearch(r) => {
                             assert!(self.begun.insert(r.id.0), "request ids are fresh");
                             self.searches_out.push(r.id.0);
@@ -1310,6 +1560,7 @@ pub(crate) mod tests {
                         Effect::ShowLabels { req, hints, .. } => {
                             assert!(self.begun.contains(&req.0));
                             self.shown.insert(req.0);
+                            self.shows += 1;
                             if hints.iter().any(|h| h.label.len() == 2) {
                                 self.two_key_picks.insert(req.0);
                             }
@@ -1320,7 +1571,12 @@ pub(crate) mod tests {
                                 "perform#{} without its labels shown",
                                 req.0
                             );
-                            assert!(self.performed.insert(req.0), "one action per pick");
+                            assert!(self.performed.insert(req.0), "one action at a time");
+                            // Labels shown again before another action.
+                            self.shown.remove(&req.0);
+                            let n = self.actions.entry(req.0).or_default();
+                            *n += 1;
+                            assert!(*n <= 1 + MAX_RESEARCHES, "pick {} acted {n} times", req.0);
                             self.two_key += usize::from(self.two_key_picks.contains(&req.0));
                             self.actions_out.push(req.0);
                         }
@@ -1395,9 +1651,13 @@ pub(crate) mod tests {
                 }
                 11 if !book.actions_out.is_empty() => {
                     let req = book.actions_out.remove(0);
+                    let outcome = match rng.below(3) {
+                        0 => Outcome::Stale(StaleReason::Moved),
+                        _ => Outcome::Done(ActionPath::Invoke),
+                    };
                     Event::ActionDone {
                         req: ReqId(req),
-                        outcome: Outcome::Done(ActionPath::Invoke),
+                        outcome,
                     }
                 }
                 12 => Event::ScrollEnded {
@@ -1409,7 +1669,7 @@ pub(crate) mod tests {
 
         #[test]
         fn the_rules_hold_for_any_sequence() {
-            let (mut performed, mut shown, mut two_key) = (0, 0, 0);
+            let (mut performed, mut shown, mut two_key, mut researches) = (0, 0, 0, 0);
             for seed in 1..=300u64 {
                 let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
                 let mut r = Rig::new();
@@ -1447,15 +1707,16 @@ pub(crate) mod tests {
                 for req in &book.begun {
                     assert_eq!(book.ended.get(req), Some(&1), "seed {seed}: pick {req}");
                 }
-                performed += book.performed.len();
-                shown += book.shown.len();
+                performed += book.actions.values().sum::<u32>();
+                shown += book.shows;
                 two_key += book.two_key;
+                researches += book.researches;
             }
-            // The sequences reach every state, not just idle, and
-            // complete two-letter labels.
+            // The sequences reach every state, not just idle, complete
+            // two-letter labels and search again after stale elements.
             assert!(
-                performed > 500 && shown > 1500 && two_key > 90,
-                "{performed} {shown} {two_key}"
+                performed > 500 && shown > 1500 && two_key > 90 && researches > 50,
+                "{performed} {shown} {two_key} {researches}"
             );
         }
     }

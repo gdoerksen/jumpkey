@@ -308,6 +308,21 @@ impl<V: Cacheable, C: Clock> CacheManager<V, C> {
         }
     }
 
+    /// Drop every entry `origin` made. A pick's re-search uses it so no
+    /// window in its scope is served from the cache (roadmap step 6,
+    /// PR 5).
+    pub fn invalidate_origin(&mut self, origin: Origin) {
+        let keys: Vec<WindowKey> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.origin == origin)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            self.evict(key);
+        }
+    }
+
     /// Remove every entry.
     pub fn clear(&mut self) {
         self.evicted
@@ -532,6 +547,19 @@ mod tests {
         c.put(1, v(&[1]));
         c.invalidate(1);
         assert!(c.get(1).is_none());
+    }
+
+    #[test]
+    fn invalidate_origin_keeps_the_other_origins_entries() {
+        let mut c = cache(500);
+        let now = c.now();
+        c.insert(1, v(&[1]), Origin::Hotkey, now);
+        c.insert(2, v(&[2]), Origin::Prewarm, now);
+        c.insert(3, v(&[3]), Origin::Hotkey, now);
+        c.invalidate_origin(Origin::Hotkey);
+        assert_eq!(c.len(), 1);
+        assert!(matches!(c.lookup(2, Origin::Prewarm), Lookup::Hit(_)));
+        assert_eq!(c.take_evicted().len(), 2, "dropped outside the lock");
     }
 
     #[test]

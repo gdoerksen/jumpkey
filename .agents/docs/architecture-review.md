@@ -33,10 +33,10 @@ a cold browser search is 45–245 ms on the fixtures; desktop apps take
 |---|---|---|---|---|
 | 1 | **Done (2026-11-21).** Small correctness fixes: reload safety (#8), warming-hook "invalidate on move" (#10), the **quick fix** for the ID/cache bug (issue #22, weakness 6) | Silent config resets, wasted searches, wrong clicks | — | S each |
 | 2 | **Done (2026-11-22).** Faster browser walk (#41) and the empty first press (#53). A spike compared pruning off-viewport subtrees with a one-call subtree cache; the cache won (no labels lost) and shipped: dense-list 721 → 165 ms, long-feed 1,296 → 243 ms. The prune variant stays on branch `spike/browser-walk` | The slowest part of the existing features | — | M |
-| 3 | **Done (2026-11-22).** The core already built on Linux (the `tracing-appender` failure was wasm-only) and all 123 core tests passed there; only 3 Windows-only imports in `main.rs` failed `-D warnings`. Now guarded by a `check / linux` CI job (clippy + tests, default and `telemetry`) and `cargo script check-linux` (clippy for Linux, tests in WSL when available). Pure helpers still inside `src/windows` (walk retry policy, `is_on_screen`, walk-dump JSON, overlay layout maths) aren't covered; they move to the core in step 6. Original item: **Portability guard** (weakness 2, round 7): `cargo check` and `cargo test --lib` for `x86_64-unknown-linux-gnu` in CI and in the local checks, and fix whatever doesn't build (e.g. `tracing-appender`, Windows-only deps not behind `cfg`) | Makes "portable core" a check rather than an intention, before steps 5–6 add a lot of core code | — | S |
+| 3 | **Done (2026-11-22).** The core already built on Linux (the `tracing-appender` failure was wasm-only) and all 123 core tests passed there; only 3 Windows-only imports in `main.rs` failed `-D warnings`. Now guarded by a `check / linux` CI job (clippy + tests, default and `telemetry`) and `cargo script check-linux` (clippy for Linux, tests in WSL when available). Pure helpers still inside `src/windows` (walk retry policy, `is_on_screen`, walk-dump JSON, overlay layout maths) aren't covered; step 6 moved the pick flow, the label anchor (`app::anchor`), the matcher and the key filter into the core (checked on Linux), and the overlay layout maths waits for step 7. Original item: **Portability guard** (weakness 2, round 7): `cargo check` and `cargo test --lib` for `x86_64-unknown-linux-gnu` in CI and in the local checks, and fix whatever doesn't build (e.g. `tracing-appender`, Windows-only deps not behind `cfg`) | Makes "portable core" a check rather than an intention, before steps 5–6 add a lot of core code | — | S |
 | 4 | **Done (2026-11-22).** The design holds: in 9 menu cases (Win32, Win11 XAML, Chromium, WinUI) a no-activate overlay plus `WH_KEYBOARD_LL` kept every menu open and no swallowed key leaked. Jumpkey's own chords must be matched **in the hook** while a mode is active (passing them to `RegisterHotKey` closes Win32 and Chromium menus). Chromium exposes ScrollPattern only on scroll containers that are in its accessibility tree. `KeyEvent` landed in the core (`src/input.rs`). Findings under #34; prototype on branch `spike/hook`. Original item: **Hook spike** (#34, widened for #54): does a no-activate overlay + `WH_KEYBOARD_LL` keep menus open and swallow keys reliably? Does Chromium expose ScrollPattern on scroll containers, and how fast is the search for them (the one-call tree fetch from step 2 should make this cheap)? Record what the hook delivers as **platform-neutral key events** (physical key, modifiers, down/up), the seam a macOS event tap would fill | One throwaway prototype answers the riskiest question for menus *and* scroll mode | — | S |
 | 5 | **Done (2026-11-22).** Scroll mode v1 shipped in two PRs: groundwork (`input::Chord`, the pure `scroll.rs` core with `ScrollMode` + `Motion`, the dedicated hook thread) and the feature (area discovery, wheel engine, indicator, main-loop session, config, Settings, telemetry). Owner decisions are under #54. Original item: **Scroll mode v1** (#54) on the hook from step 4, as a self-contained mode the state machine absorbs later | User-visible feature; proves the hook, the off-thread worker pattern and a no-activate indicator window in daily use | 4 | M |
-| 6 | **State machine + no-activate pick overlay** (Appendix A, #26), with the pick flow moved out of `main.rs` (#3) into the **platform-free core**: it consumes commands and key events and talks to `ElementSource` / overlay / input traits in neutral types, tested with fakes. The ID/cache thorough fix (`Snapshot`, weakness 6) lands here | Removes queued hotkeys (#15, #47) and the re-search after every pick (#48), gives menu mode a home, and is where the portability seams get designed from real callers (weakness 1) | 3, 5 | L |
+| 6 | **Done (2026-12-12).** Seven PRs: PR 0 (baseline, `check` mode, labels file, probe), PR 1 (`Snapshot` + `ElementSource`, the thorough #22 fix; `Backend` deleted), PR 2a/2b (the pick machine on the main loop, search and actions on a UIA worker), PR 3 (one input thread; scroll mode on it), PR 4a (pick keys from the keyboard hook), PR 4b (the no-activate overlay; the window hotkey passes through so the window picker keeps the right to set the foreground), PR 5 (the check before acting: gone, or moved with cached labels → search again without the cache, at most 2 times, then a message). Live: all 21 `check` cases 10/10. Measured against the step's baseline: hotkey→visible faster in 27 of 30 rows, jumpkey CPU per press −27 %, the target's CPU between repeat presses −85 % (#48). Still open: the elevated-target fallback awaits a hand test; Alt-containing entry chords can still close menus (step 7). Original item: **State machine + no-activate pick overlay** (Appendix A, #26), with the pick flow moved out of `main.rs` (#3) into the **platform-free core**: it consumes commands and key events and talks to `ElementSource` / overlay / input traits in neutral types, tested with fakes. The ID/cache thorough fix (`Snapshot`, weakness 6) lands here | Removes queued hotkeys (#15, #47) and the re-search after every pick (#48), gives menu mode a home, and is where the portability seams get designed from real callers (weakness 1) | 3, 5 | L |
 | 7 | Per-monitor overlays (#12, #32, #37), then menu mode (#33) | Mixed-DPI correctness, per-keystroke cost, the menu goal | 6 | L |
 | 8 | Shared UIA cache + event-driven freshness + serve-stale (#20–22), **re-scoped after the real-site check**: may shrink to "warm on foreground change" | After step 2 a miss costs 45–245 ms on the fixtures, so this mainly matters for very large real pages | 6 | M–L? |
 | — | **Step 2 follow-ups:** disabled Vivaldi buttons labelled after the one-call fetch (#41 status); the #53 retry budget is too short on a cold Vivaldi start; the **real-site check** of both walk variants (owner opens 2–3 daily sites) | Small, measured fixes; the real-site check decides prune vs cache for good and re-scopes step 8 | — | S each |
@@ -132,7 +132,7 @@ from one Windows implementation.
 
 ### 1. The `Backend` trait isn't doing its job
 
-> **Status (2026-11-22):** open; **keep and redesign** (round 7: write for portability). Replaced in roadmap step 6 by seams designed from the pick flow's real callers (`ElementSource` and friends), each with a test fake.
+> **Status (2026-12-12):** **done** (roadmap step 6). `Backend` is deleted (PR 1). The seams were designed from the pick flow's real callers: `ElementSource` (search and perform, with a `Snapshot` that owns its handles), `Ports` (what the machine asks the shell to do) and `Labeler`, each with a test fake; the Windows shell implements them. Earlier (2026-11-22): keep and redesign (round 7).
 
 The trait has two methods (`enumerate_foreground`, `perform`) and nothing
 uses it generically. `main.rs` calls `enumerate_by_scope`, `hint_anchor` and
@@ -152,7 +152,7 @@ keep that promise honest.
 
 ### 3. `main.rs` holds the app logic
 
-> **Status (2026-11-21):** open. `handle_pick_element` is now `src/main.rs:738` and also carries the telemetry spans.
+> **Status (2026-12-12):** **done** (roadmap step 6). The pick flow is the platform-free `app::machine` (driven by `app::driver`), tested with fakes and on Linux; `src/windows/shell.rs` carries out its effects. `main.rs` (663 lines) is startup and the message loop; hotkeys and the tray go through one `Command` path, so the settings block is no longer written twice.
 
 `handle_pick_element` (`src/main.rs:738`) runs the whole pick in the binary,
 where it can't be tested. The main loop also has the "open settings → apply
@@ -173,7 +173,7 @@ the tray). See the detailed section below.
 
 ### 5. Picking is synchronous and blocks the main loop
 
-> **Status (2026-11-21):** open. Scroll mode (#54) is designed not to add another nested loop.
+> **Status (2026-12-12):** **done** (roadmap step 6). The search and the action run on a UIA worker thread (PR 2b); the main loop never blocks on a pick, and the probe's `main_block_us_max` fell from roughly the search time to a few ms.
 
 `pick_hint` runs its own message loop inside the main one. While the overlay
 is open, config reloads and tray commands wait. On a cold cache the UIA
@@ -183,6 +183,8 @@ for features that need to react during a pick.
 ### 6. Element IDs are tied to backend state, and the cache check is unreliable
 
 > **Status (2026-11-21):** **quick fix done** (issue #22 on `gdoerksen/jumpkey`). Reproduced live first: pick in B, pick in A (the hotkey backend resets its table), back to B → `served from cache` with B's IDs now naming A's elements. The fix tags each cache entry with a process-unique ID generation (`cache::Generation`), renewed on every reset, and only accepts hits from the current one. Found along the way: the warming thread's own check almost always accepted entries (its table never reset, so every ID number "existed"), so its walks after a foreground change or move were mostly no-ops, and its table pinned every UIA element it ever saw. It now skips windows with any fresh entry (`warm_window`) and starts a fresh table per walk. The thorough fix (`Snapshot`, option 3) is still open.
+>
+> **Status (2026-12-12):** **done** (roadmap step 6). `Snapshot` owns its elements and their handles, and `choose` consumes it, so an action can only run against the snapshot whose labels were shown (PR 1); the cache stores the handles with the elements, and `cache::Generation` became `Origin { Hotkey, Prewarm }`. The check before acting (PR 5, #22) backs it up at run time.
 
 `ElementId` is only meaningful inside the `WindowsBackend` instance that
 created it. That instance's map from ID to UIA element changes on every
@@ -541,7 +543,7 @@ _Superseded by the current roadmap at the top of this document._
 
 ## 15. Three nested modal loops block the app
 
-> **Status (2026-11-21):** open. Since PR #24, hotkeys pressed during the splash are no longer stuck until the next message; they fire right after it (#49).
+> **Status (2026-12-12):** **pick and scroll done** (roadmap step 6). The pick no longer runs a nested loop: the machine runs on the main loop (PR 2b), the search and the action on a worker, and the overlay never takes focus (PR 4b), so config reloads and tray commands are handled during a pick; scroll mode never had one (step 5). Settings and message boxes are still modal; hotkeys pressed while Settings is open are discarded (owner, 2026-11-22). Earlier (2026-11-21): open. Since PR #24, hotkeys pressed during the splash are no longer stuck until the next message; they fire right after it (#49).
 
 The main thread runs the main loop, and three things start their own nested
 message loop on top of it:
@@ -746,7 +748,7 @@ not a different number.
 
 ## 22. Nothing checks the chosen element before acting on it
 
-> **Status (2026-11-21):** open.
+> **Status (2026-12-12):** **done** (roadmap step 6, PR 5). Before acting, the worker re-reads the element's bounds once (~1 ms) and compares them with where its label was drawn, each edge within 4 px at 100 % (scaled by the monitor's DPI). Gone (no bounds or zero size) → not acted on. Moved → not acted on **only if the labels came from the cache** (they may have been drawn over something else); labels from a search for this pick were where the element was, so a moved element is still the one picked and is acted on (owner, 2026-12-12). Not acted on → search again without the cache and show fresh labels (the typed prefix isn't kept), at most 2 times; then a message. Window picks check only that the window still exists. Telemetry: `researches` on the pick, `precheck` on each `perform` span. Live: `precheck-moved`, `precheck-fresh-moved` 10/10. The element-ID half of the bug was fixed thoroughly by `Snapshot` (PR 1).
 
 `perform` acts on the stored `UIElement` without checking that it still
 exists or is where its label was drawn. With any caching, and even without
@@ -904,7 +906,7 @@ on, and for Gmail rows.
 
 ## 26. The overlay takes keyboard focus, which may close transient UI
 
-> **Status (2026-11-22):** **alternative design proven** by the step 4 spike (#34): with the overlay never activated and keys read by a low-level hook, every tested menu, dropdown and suggestion list stayed open and swallowed keys didn't reach it. The pick overlay still takes focus today; it moves to the no-activate model in step 6.
+> **Status (2026-12-12):** **done** (roadmap step 6, PR 4b). The pick overlay is `WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`, shown with `SW_SHOWNOACTIVATE`; keys come from the keyboard hook (PR 4a). Live: `focus-kept` and `menu-win32` 10/10. Exception: an elevated target (the hook can't see its keys) gets an overlay that takes focus, pending the owner's hand test. Earlier (2026-11-22): **alternative design proven** by the step 4 spike (#34): with the overlay never activated and keys read by a low-level hook, every tested menu, dropdown and suggestion list stayed open and swallowed keys didn't reach it. The pick overlay still takes focus today; it moves to the no-activate model in step 6.
 
 `run_pick` shows the overlay with `SW_SHOWNOACTIVATE`, then immediately
 calls `SetForegroundWindow` + `SetFocus` on it so keystrokes reach it. When
@@ -1941,7 +1943,7 @@ and arguably the cursor belongs with it)?
 
 ## 47. Pressing the hotkey while the overlay is open queues another pick
 
-> **Status (2026-11-21):** open.
+> **Status (2026-12-12):** **done** (roadmap step 6, PR 2b; keys from the hook in PR 4a). The pick hotkey while labels show, or during the search, closes the pick (`cancel_by = hotkey`) and never queues (owner, 2026-11-22). Live: `toggle`, `toggle-during-search`, `rapid-x3` 10/10.
 
 Very likely one of the "fire all at once" behaviours the owner has seen
 (#15):
@@ -1971,7 +1973,7 @@ state-machine point from #33 again.
 
 ## 48. Every pick triggers a background re-search of the same window
 
-> **Status (2026-11-21):** open.
+> **Status (2026-12-12):** **done** (roadmap step 6, PR 4b). The target never loses the foreground, so nothing triggers the warming thread after a pick: the target's CPU between repeat presses fell ~85 % in the PR 4b A/B.
 
 When the overlay hides, Windows activates the target app again, which
 fires `EVENT_SYSTEM_FOREGROUND`. The warming hook skips **jumpkey's own**
@@ -2483,7 +2485,7 @@ Window`) or its own states. **(open)**, leaning to one `Picking` with a
 | `Acting` | `ActionDone(OpenedSubmenu)` and auto re-show **on** | `AwaitingPopup` | owner, round 2 |
 | `Acting` | `ActionDone(OpenedSubmenu)` and auto re-show **off** | `Idle` | owner, round 2 (setting) |
 | `Acting` | `ActionDone(leaf / other)` | `Idle`; restore cursor if a synthesized click (#46) | owner, round 5 |
-| `Acting` | `ActionDone(PreCheckFailed)` | `Searching` (re-search and re-show) **(open: keep typed prefix?)** | #22 |
+| `Acting` | `ActionDone(Stale)` (gone; or moved with labels from the cache) | `Searching` again: no cache, fresh labels, typed prefix not kept; at most 2 times, then `Idle` with a message (owner, 2026-12-12) | #22 |
 | `AwaitingPopup` | `PopupAppeared` (+ settled) | `Searching(depth+1)`, scoped to the popup; **only the menu gets labels** (experiment) | owner, round 2 |
 | `AwaitingPopup` | `Timeout` | **(open)**: show whatever exists, or `Idle` | owner: max wait undecided |
 | any | `ConfigChanged` | apply when back in `Idle` (or immediately if safe) **(open)** | #8 |

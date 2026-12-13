@@ -15,6 +15,10 @@
     esc     Esc presses that reached the page
     scroll  scroll events seen
     pos     where the "mover" button is (A or B)
+  The harness moves the mover with two keys, which don't count in
+  `keys` and type nothing: `m` moves it now, `n` moves it 400 ms later
+  (so it can move while jumpkey's labels show and the keyboard hook
+  takes every key).
 -->
 <style>
   body { font: 16px system-ui, sans-serif; margin: 20px; }
@@ -63,16 +67,22 @@
   wire(document.getElementById('mover'), 'mover');
   document.addEventListener('keydown', e => {
     if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return;
+    if (e.key === 'm' || e.key === 'n') {
+      e.preventDefault();
+      if (e.key === 'm') flip(); else setTimeout(flip, 400);
+      return;
+    }
     if (e.key === 'Escape') st.esc++; else st.keys++;
     show();
   }, true);
   const onScroll = () => { st.scroll++; show(); };
   window.addEventListener('scroll', onScroll);
   document.getElementById('scroller').addEventListener('scroll', onScroll);
-  // The mover jumps between two spots, for the pre-action check (#22).
+  // The mover jumps between two spots on `m` / `n`, for the pre-action
+  // check (#22).
   const mover = document.getElementById('mover');
   function place() { mover.style.left = st.pos === 'A' ? '0px' : '360px'; }
-  setInterval(() => { st.pos = st.pos === 'A' ? 'B' : 'A'; place(); show(); }, 1500);
+  function flip() { st.pos = st.pos === 'A' ? 'B' : 'A'; place(); show(); }
   place();
   show();
 </script>

@@ -43,17 +43,76 @@ pub struct SearchRequest {
     pub scope: ScopeMode,
     /// Where the user was when the pick started.
     pub ctx: PickContext,
+    /// Search again rather than serve a cached result: a re-search after
+    /// the picked element was gone or had moved, where the cache would
+    /// hand back the same stale elements.
+    pub fresh: bool,
 }
 
-/// Whether [`ElementSource::perform`] should first check that the
-/// element is still where its label was drawn.
+/// What [`ElementSource::perform`] checks before acting: that the
+/// element still exists and, optionally, is still where its label was
+/// drawn (issue #22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreCheck {
     /// Act without checking.
     Skip,
-    /// Check first; report [`Outcome::Stale`] if the element is gone or
-    /// has moved.
-    Verify,
+    /// Report [`Outcome::Stale`] if the element is gone. A moved element
+    /// is the same element, so it is acted on (and the move recorded):
+    /// labels from a search done for this pick were drawn where the
+    /// elements were, so the user picked the element, not the spot.
+    Exists,
+    /// Report [`Outcome::Stale`] if the element is gone or has moved.
+    /// For labels from the cache, which may have been drawn where the
+    /// element used to be, over something else.
+    InPlace,
+}
+
+impl PreCheck {
+    /// The check for labels from a search the cache served
+    /// (`from_cache`) or that ran for this pick.
+    pub fn for_labels(from_cache: bool) -> Self {
+        if from_cache {
+            Self::InPlace
+        } else {
+            Self::Exists
+        }
+    }
+}
+
+/// How far, in pixels at 100 % scaling, an edge may move before the
+/// element counts as moved.
+pub const MOVE_TOLERANCE_PX: i32 = 4;
+
+/// [`MOVE_TOLERANCE_PX`] for a monitor at `dpi` (96 = 100 %; 0 = unknown,
+/// taken as 96).
+pub fn move_tolerance(dpi: u32) -> i32 {
+    let dpi = if dpi == 0 { 96 } else { i64::from(dpi) };
+    ((i64::from(MOVE_TOLERANCE_PX) * dpi + 48) / 96) as i32
+}
+
+/// Whether an element whose label was drawn from `drawn` is still
+/// there, given where it is `now` (`None`: it no longer exists). Each
+/// edge may be off by `tolerance` pixels.
+pub fn still_there(drawn: Bounds, now: Option<Bounds>, tolerance: i32) -> Result<(), StaleReason> {
+    let Some(now) = now else {
+        return Err(StaleReason::Gone);
+    };
+    if now.width <= 0 || now.height <= 0 {
+        return Err(StaleReason::Gone);
+    }
+    let edges = |b: Bounds| {
+        let (l, t) = (i64::from(b.x), i64::from(b.y));
+        [l, t, l + i64::from(b.width), t + i64::from(b.height)]
+    };
+    let moved = edges(drawn)
+        .into_iter()
+        .zip(edges(now))
+        .any(|(a, b)| (a - b).abs() > i64::from(tolerance));
+    if moved {
+        Err(StaleReason::Moved)
+    } else {
+        Ok(())
+    }
 }
 
 /// Why a checked element wasn't acted on.
@@ -63,6 +122,16 @@ pub enum StaleReason {
     Gone,
     /// The element exists but is no longer where its label was drawn.
     Moved,
+}
+
+impl StaleReason {
+    /// Telemetry `precheck` value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gone => "gone",
+            Self::Moved => "moved",
+        }
+    }
 }
 
 /// How an action was carried out. For [`Action::Invoke`] the first six
@@ -116,7 +185,7 @@ impl ActionPath {
 pub enum Outcome {
     /// The action ran.
     Done(ActionPath),
-    /// [`PreCheck::Verify`] found the element gone or moved; nothing was
+    /// The [`PreCheck`] found the element gone (or moved); nothing was
     /// done.
     Stale(StaleReason),
     /// The action failed. Holds the error with its causes, one line
@@ -218,7 +287,78 @@ mod tests {
                 target: Some(WindowRef(window)),
                 ..PickContext::default()
             },
+            fresh: false,
         }
+    }
+
+    fn at(x: i32, y: i32, width: i32, height: i32) -> Bounds {
+        Bounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn still_there_allows_the_tolerance_on_every_edge() {
+        let drawn = at(100, 200, 50, 20);
+        assert_eq!(still_there(drawn, Some(drawn), 4), Ok(()));
+        assert_eq!(still_there(drawn, Some(at(104, 196, 50, 20)), 4), Ok(()));
+        // Grown by 4 on the right and bottom: within.
+        assert_eq!(still_there(drawn, Some(at(100, 200, 54, 24)), 4), Ok(()));
+        for moved in [
+            at(105, 200, 50, 20),
+            at(100, 195, 50, 20),
+            at(100, 200, 55, 20),
+            at(100, 200, 50, 25),
+            at(460, 200, 50, 20),
+        ] {
+            assert_eq!(
+                still_there(drawn, Some(moved), 4),
+                Err(StaleReason::Moved),
+                "{moved:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn still_there_calls_a_missing_or_empty_element_gone() {
+        let drawn = at(0, 0, 10, 10);
+        assert_eq!(still_there(drawn, None, 4), Err(StaleReason::Gone));
+        assert_eq!(
+            still_there(drawn, Some(at(0, 0, 0, 10)), 4),
+            Err(StaleReason::Gone)
+        );
+        assert_eq!(
+            still_there(drawn, Some(at(0, 0, 10, 0)), 4),
+            Err(StaleReason::Gone)
+        );
+    }
+
+    #[test]
+    fn still_there_handles_far_off_coordinates() {
+        let drawn = at(i32::MAX - 10, i32::MIN, 10, 10);
+        assert_eq!(still_there(drawn, Some(drawn), 0), Ok(()));
+        assert_eq!(
+            still_there(drawn, Some(at(i32::MIN, i32::MIN, 10, 10)), 4),
+            Err(StaleReason::Moved)
+        );
+    }
+
+    #[test]
+    fn the_tolerance_scales_with_dpi() {
+        assert_eq!(move_tolerance(96), 4);
+        assert_eq!(move_tolerance(0), 4);
+        assert_eq!(move_tolerance(120), 5);
+        assert_eq!(move_tolerance(144), 6);
+        assert_eq!(move_tolerance(192), 8);
+    }
+
+    #[test]
+    fn cached_labels_check_the_position_and_fresh_ones_only_existence() {
+        assert_eq!(PreCheck::for_labels(true), PreCheck::InPlace);
+        assert_eq!(PreCheck::for_labels(false), PreCheck::Exists);
     }
 
     #[test]

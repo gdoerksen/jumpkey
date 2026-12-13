@@ -97,13 +97,14 @@ Milestones).
 | `kind` | `element` or `window`. |
 | `scope` | Scope mode at the time. |
 | `count` | Hints shown. |
-| `outcome` | `picked`, `cancelled`, `empty` (nothing to show), `error` (the search or the overlay failed), or `interrupted` (jumpkey exited while the action ran). |
+| `outcome` | `picked`, `cancelled`, `empty` (nothing to show), `error` (the search or the overlay failed), or `interrupted` (jumpkey exited while the action ran). `picked` also covers a label typed whose action didn't run because the element was stale (see `researches` and the last `perform` span's `precheck`). |
 | `cancel_by` | Only when `outcome` is `cancelled`: how the pick was closed, while searching or while the labels showed. `esc`: Esc pressed. `click`: a mouse button was pressed (the click still reaches the app). `focus_lost`: another window came to the front (Alt+Tab, the Windows key, another window taking focus); for an admin window's pick (`overlay_activated`), also a click inside that window while the labels show, since the labels had the focus. `wheel`: the mouse wheel was turned. `lock`: the session locked or the desktop switched. `hotkey`: the same picker's hotkey again. `other_hotkey`: another of jumpkey's hotkeys (the other picker, scroll mode, Settings), which then runs. `stalled`: jumpkey's main thread didn't take input for 2 s, so the keyboard hook gave the keys back. `quit`: jumpkey exited. Keys, clicks, the wheel and window changes come from the input thread's hooks. |
 | `modifier` | Modifier on the completing keystroke: `none`, `ctrl`, `shift` (element picker). |
 | `keystrokes`, `backspaces` | Characters typed and backspaces pressed in the overlay. |
 | `from_cache` | The search was served from the element cache. |
 | `search_queue_us` | How long the search waited for the worker (it runs one job at a time; a cancelled pick's search still finishes first). Element picker only, when the search finished. |
 | `reply_us` | How long the search's result waited for the main loop. |
+| `researches` | Times this pick searched again because the element picked was stale (gone, or moved with labels from the cache) when its action was about to run; 0 normally, at most 2. Each round adds a `search_job` and a `perform` span, and repeats the milestones from `enum_start` on. |
 | `overlay_activated` | The target window is elevated, so the keyboard hook can't see its keys and this pick's overlay took focus instead. |
 | `hook_install_us` | Time to start the pick's input on the input thread: install the keyboard and mouse hooks and the WinEvents, and read the held keys. |
 | `hotkey_source` | `message`: `WM_HOTKEY` was seen by the main loop and `queue_ms` / the `hotkey` milestone are exact. `dispatch`: the pick started some other way (a pick hotkey pressed in scroll mode), so the `hotkey` milestone is when it was handled. |
@@ -150,7 +151,7 @@ milestones. Attributes:
 | `overlay_state` | Laying out and preparing the hints. | `n` |
 | `render` | Drawing the first frame and handing it to Windows. | |
 | `show` | Showing the overlay without taking focus (schema 1–2: `show_focus`, which also took keyboard focus). `activated`: it took focus anyway, for an elevated target. | `activated` |
-| `perform` | Running the chosen action, on the worker thread. | `action`, `queue_us`, `invoke_path`, `ok` |
+| `perform` | Running the chosen action, on the worker thread. `precheck`: the check before acting (`ok`; `moved`: moved but acted on, since its labels came from a search for this pick; `gone` / `moved`: not acted on, with `ok` false and the pick searching again; `skipped`). Window picks don't record it. | `action`, `queue_us`, `invoke_path`, `precheck`, `ok` |
 
 Span names and attributes may change as the code changes (bump `schema`
 when one is renamed or removed). The milestones below are the stable
@@ -160,7 +161,10 @@ part.
 
 Any refactor of the pick path must keep emitting these, at the same
 meaning, so measurements from before and after can be compared. The
-analysis scripts treat a missing milestone as an error.
+analysis scripts treat a missing milestone as an error. A pick that
+searched again (`researches` > 0) repeats the milestones from
+`enum_start` on; the first occurrence is the one intervals use, so
+hotkey → `shown` stays the time to the first labels.
 
 | Milestone | Element picker | Window picker | Meaning |
 |---|---|---|---|
@@ -180,7 +184,7 @@ analysis scripts treat a missing milestone as an error.
 
 The telemetry layer keeps number and true/false fields, and string
 fields only from a short whitelist (`kind`, `scope`, `outcome`,
-`cancel_by`, `first_from`, `exit_by`, `modifier`, `cache`, `action`,
+`cancel_by`, `first_from`, `exit_by`, `modifier`, `cache`, `action`, `precheck`,
 `invoke_path`, `hotkey_source`, `process.executable.name`,
 `milestone`), cut to 64 characters. Any other
 string field (a title, an element name) is dropped and counted in

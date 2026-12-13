@@ -104,6 +104,7 @@ impl PickTrace {
             reply_us = Empty,
             hook_install_us = Empty,
             overlay_activated = Empty,
+            researches = Empty,
             hotkey_source,
             queue_ms,
             since_foreground_change_ms = since_fg,
@@ -165,6 +166,7 @@ impl PickTrace {
         s.record("from_cache", summary.from_cache);
         s.record("keystrokes", summary.keys);
         s.record("backspaces", summary.backspaces);
+        s.record("researches", summary.researches);
         if let Some(m) = summary.modifier {
             s.record("modifier", m.as_str());
         }
@@ -315,6 +317,7 @@ mod tests {
             keys,
             backspaces: 1,
             modifier: Some(PickModifier::None),
+            researches: 1,
         };
         let lines = capture(|| {
             note_message(WM_HOTKEY, unsafe { GetTickCount() });
@@ -337,6 +340,7 @@ mod tests {
         assert_eq!(a["keystrokes"], 2);
         assert_eq!(a["backspaces"], 1);
         assert_eq!(a["from_cache"], true);
+        assert_eq!(a["researches"], 1);
         assert_eq!(a["modifier"], "none");
         assert_eq!(a["hotkey_source"], "message");
         assert!(a["queue_ms"].is_u64());

@@ -55,6 +55,7 @@ const STRING_FIELDS: &[&str] = &[
     "cache",
     "action",
     "invoke_path",
+    "precheck",
     "hotkey_source",
     "process.executable.name",
     "milestone",
