@@ -283,6 +283,9 @@ pub struct Shell {
     activate_overlay: bool,
     /// The window the last pick was for (see `begin_search`).
     pick_target: HWND,
+    /// The last pick searched only an elevated window (scope: active
+    /// window), so an empty result means jumpkey couldn't see inside it.
+    searched_only_elevated: bool,
     /// When the hook saw the pick input being handled (QPC), so
     /// `key_complete` is the key's time, not when the main loop got it.
     input_qpc: Option<i64>,
@@ -320,6 +323,7 @@ impl Shell {
             pick_input_req: None,
             activate_overlay: false,
             pick_target: HWND::default(),
+            searched_only_elevated: false,
             input_qpc: None,
             overlay: PickOverlay::new(),
             traces: HashMap::new(),
@@ -586,6 +590,8 @@ impl Shell {
         // picks.
         self.activate_overlay = crate::windows::elevation::target_is_elevated(target);
         trace.overlay_activated(self.activate_overlay);
+        self.searched_only_elevated =
+            self.activate_overlay && req.search.scope == ScopeMode::ActiveWindow;
         if self.activate_overlay {
             tracing::info!("elevated target: the overlay takes focus for this pick");
         }
@@ -721,6 +727,21 @@ impl Shell {
                 PickEnd::Cancelled(by) => tracing::info!(by = by.as_str(), "pick cancelled"),
                 PickEnd::Interrupted => tracing::info!("pick interrupted by exit"),
                 PickEnd::Empty => match summary.kind {
+                    // Only an admin (elevated) window was searched: Windows
+                    // doesn't let a non-elevated process read its UI, so
+                    // the search always comes back empty. Say why instead
+                    // of nothing. Not for the wider scopes, where an admin
+                    // window in front (full screen, say) would show this on
+                    // every press.
+                    PickKind::Element if self.searched_only_elevated => {
+                        tracing::info!("no elements: the target window is elevated");
+                        notification::info(
+                            "jumpkey",
+                            "This window is running as administrator, so jumpkey can't \
+                             see inside it.\n\nThe window picker still works here. To \
+                             pick elements in admin windows, run jumpkey as administrator.",
+                        );
+                    }
                     PickKind::Element => {
                         tracing::info!("no interactable elements in foreground window")
                     }

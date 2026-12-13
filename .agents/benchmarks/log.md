@@ -14,6 +14,28 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-13: admin-window hand test (roadmap step 6, PR 4b and 5)
+
+By hand, by the owner, on the PR5 build with the review fixes
+(`1f2ec72`, before the rebase), jumpkey not elevated. Targets: Task
+Manager and an admin terminal. Telemetry confirmed each pick's path.
+
+- **Element picker: nothing to pick.** Every press on an admin window
+  ended `outcome = empty` (`overlay_activated = true`): Windows blocks
+  UI Automation from a non-elevated process into an elevated one, so
+  the search finds no elements. Not a regression: the PR4a build
+  (`1a4668f`) behaves the same, and so does clicking admin UI. The
+  activated overlay only matters for the window picker (EnumWindows
+  sees admin windows) and for a target jumpkey can't query.
+- **Window picker with an admin window in front: all 6 steps pass.**
+  4 picks (the chosen window came to the front); cancels by Esc, by a
+  click inside the admin window and by Alt+Tab (`focus_lost`, the
+  review's stuck-labels fix), and by the same hotkey; a menu in a
+  normal window stayed open with the element hotkey (no-activate path
+  unchanged).
+- Esc during the search, before labels show, still isn't seen for an
+  admin window (documented gap).
+
 ## 2026-12-12: check before acting (roadmap step 6, PR 5)
 
 **Verdict: no cost on the way to the labels.** The check runs after
