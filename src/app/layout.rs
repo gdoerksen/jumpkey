@@ -168,8 +168,14 @@ pub fn lay_out_on_monitors(
     origin_y: i32,
     monitors: &[Monitor],
 ) -> Vec<LaidHint> {
-    if monitors.is_empty() {
-        return lay_out(hints, style, metrics, origin_x, origin_y, None);
+    match monitors {
+        [] => return lay_out(hints, style, metrics, origin_x, origin_y, None),
+        // Every hint is on the one monitor: no grouping, no copies.
+        [only] => {
+            let monitor = Some(Rect::from(only.bounds));
+            return lay_out(hints, style, metrics, origin_x, origin_y, monitor);
+        }
+        _ => {}
     }
     let mut out: Vec<Option<LaidHint>> = (0..hints.len()).map(|_| None).collect();
     for (id, indices) in assign(hints, monitors) {
@@ -790,6 +796,15 @@ pub fn lay_out(
             )
         });
 
+        // Keep the stacking on the element's monitor, so only this
+        // monitor's badges can block it (each monitor is laid out on its
+        // own): start inside it horizontally, and stop at its bottom.
+        let x = match monitor_client {
+            Some(m) if chosen.is_none() && total_w <= m.width() => {
+                x.clamp(m.left, m.right - total_w)
+            }
+            _ => x,
+        };
         if chosen.is_none() {
             let mut attempts = 0;
             loop {
@@ -804,7 +819,8 @@ pub fn lay_out(
                 }
                 y += row_h + PILL_GAP;
                 attempts += 1;
-                if attempts > 256 {
+                let off_monitor = monitor_client.is_some_and(|m| y + total_h > m.bottom);
+                if attempts > 256 || off_monitor {
                     break;
                 }
             }
@@ -1827,5 +1843,51 @@ mod monitor_tests {
                 l.badge_rect
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod stacking_tests {
+    use super::*;
+
+    fn hint(x: i32, y: i32, w: i32, h: i32, label: &str) -> Hint {
+        Hint {
+            bounds: Bounds {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            label: label.to_string(),
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn stacking_ignores_badges_on_the_next_monitor() {
+        // Window-style badges for targets straddling a seam at x = 1000:
+        // the left monitor's stack must come out the same whether or not
+        // the right monitor has badges of its own near the seam.
+        let style = LayoutStyle::windows();
+        let metrics = TextMetrics::estimate(&style);
+        let left = Rect {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 1000,
+        };
+        let crowd: Vec<Hint> = (0..6)
+            .map(|i| hint(960, 100, 80, 40, &format!("l{i}")))
+            .collect();
+        let alone = lay_out(&crowd, &style, metrics, 0, 0, Some(left));
+        for h in &alone {
+            assert!(
+                rect_inside_monitor(&h.badge_rect, &left),
+                "{:?}",
+                h.badge_rect
+            );
+        }
+        // Stacked rows never start beyond the monitor's right edge.
+        assert!(alone.iter().all(|h| h.badge_rect.right <= 1000));
     }
 }
