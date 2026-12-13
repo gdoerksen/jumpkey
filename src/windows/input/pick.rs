@@ -221,10 +221,6 @@ impl PickState {
     }
 
     /// Labels show on an overlay that took focus.
-    fn activated(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == PICKING_ACTIVATED
-    }
-
     fn post(&mut self, e: PickEvent) {
         if self.ended || self.out.send((now_qpc(), e)).is_err() {
             return;
@@ -320,7 +316,8 @@ impl PickState {
     /// Once an activated overlay holds the focus, any other window
     /// coming to the front cancels, even the target.
     pub(super) fn on_foreground(&mut self, hwnd: HWND) {
-        if self.activated() || !same_top_level(hwnd, self.foreground) {
+        let phase = self.phase.load(Ordering::Acquire);
+        if foreground_cancels(phase, same_top_level(hwnd, self.foreground)) {
             self.post(PickEvent::Cancel(CancelBy::FocusLost));
         }
     }
@@ -328,6 +325,15 @@ impl PickState {
     pub(super) fn on_lock(&mut self) {
         self.post(PickEvent::Cancel(CancelBy::Lock));
     }
+}
+
+/// Whether a window coming to the front cancels the pick, given the
+/// phase code and whether that window is the pick's target. Normally only
+/// another window does. Once an activated overlay (an elevated target)
+/// shows the labels it holds the focus, so the target coming back (a
+/// click inside it) cancels too: the overlay would no longer get the keys.
+fn foreground_cancels(phase: u8, is_target: bool) -> bool {
+    phase == PICKING_ACTIVATED || !is_target
 }
 
 /// QPC ticks now (the same clock as telemetry's milestones).
@@ -364,5 +370,29 @@ fn pick_key(info: &KBDLLHOOKSTRUCT) -> PickKey {
     } else {
         let (os, qwerty) = key_chars(info.vkCode, info.scanCode);
         PickKey::Char { os, qwerty }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_activated_overlay_cancels_when_the_target_comes_back() {
+        const SEARCHING: u8 = 0;
+        for (phase, is_target, cancels) in [
+            (SEARCHING, true, false),
+            (SEARCHING, false, true),
+            (PICKING, true, false),
+            (PICKING, false, true),
+            (PICKING_ACTIVATED, true, true),
+            (PICKING_ACTIVATED, false, true),
+        ] {
+            assert_eq!(
+                foreground_cancels(phase, is_target),
+                cancels,
+                "phase {phase}, target {is_target}"
+            );
+        }
     }
 }

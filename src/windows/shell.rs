@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use anyhow::Context as _;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_USER};
 
@@ -278,6 +278,8 @@ pub struct Shell {
     /// The live pick's target is elevated (the hooks can't see its
     /// keys), so its overlay takes focus. Set when its search starts.
     activate_overlay: bool,
+    /// The window the last pick was for (see `begin_search`).
+    pick_target: HWND,
     /// When the hook saw the pick input being handled (QPC), so
     /// `key_complete` is the key's time, not when the main loop got it.
     input_qpc: Option<i64>,
@@ -313,6 +315,7 @@ impl Shell {
             input,
             pick_input: None,
             activate_overlay: false,
+            pick_target: HWND::default(),
             input_qpc: None,
             overlay: PickOverlay::new(),
             traces: HashMap::new(),
@@ -458,8 +461,13 @@ impl Shell {
         // read jumpkey's own window. Hide it first (the machine's
         // HideLabels is then a no-op). A no-activate overlay leaves the
         // focus where it was.
+        // Focus goes back to the window behind it some time after the
+        // hide, so the new pick is for the window the old one was for
+        // rather than whatever `GetForegroundWindow` says right now.
+        let mut front = None;
         if self.activate_overlay && self.overlay.is_shown() {
             self.overlay.hide();
+            front = Some(self.pick_target);
         }
         let name = match kind {
             PickKind::Element => "element",
@@ -473,7 +481,14 @@ impl Shell {
                 // Captured once so the search and the label order agree
                 // even if focus moves during the walk.
                 let _s = tel_span!("capture_ctx").entered();
-                search.ctx = crate::windows::capture_context();
+                // SAFETY: no preconditions.
+                let fg = front.unwrap_or_else(|| unsafe {
+                    ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+                });
+                search.ctx = crate::windows::capture_context(fg);
+            } else if let Some(w) = front.filter(|w| !w.0.is_null()) {
+                // A window search reads nothing else from the context.
+                search.ctx.target = Some(crate::app::WindowRef(crate::windows::hwnd_to_key(w)));
             }
         }
         if self.pending_trace.replace(trace).is_some() {
@@ -536,8 +551,15 @@ impl Shell {
         // Keys come from the hook from now on (Esc and the hotkeys while
         // searching; every key once labels show).
         self.pick_input = None;
-        // SAFETY: no preconditions.
-        let target = unsafe { ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        // The window the pick is for: the one captured in the context
+        // (element picks, and a window pick replacing a pick on an
+        // activated overlay); else the foreground window now.
+        let target = match req.search.ctx.target {
+            Some(w) => crate::windows::hwnd_of(w),
+            // SAFETY: no preconditions.
+            None => unsafe { ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
+        };
+        self.pick_target = target;
         // An elevated target: the hook can't see its keys, so the overlay
         // takes focus once labels show. Until then (the search) its keys,
         // Esc included, go to the target unseen; a second Esc closes the
