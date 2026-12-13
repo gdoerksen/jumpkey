@@ -981,11 +981,17 @@ fn dpi_at(b: Bounds) -> u32 {
 /// over 6,000 bench walks).
 pub const UIA_CONNECTION_TIMEOUT_MS: u32 = 2_000;
 /// How long one UI Automation call may wait for an app to answer.
-/// Fetching a big browser page in one call has taken up to 5.1 s (2 of
+/// Without a limit, a call into an app that stopped responding waited
+/// until it answered again: 131 s once. A desktop app's whole search
+/// takes 47 ms typically and 152 ms at p99 (5,400 bench walks; two took
+/// 4.3 s, in one press while the bench was starting up). Measured on one
+/// fast machine: an older one may need more.
+pub const UIA_TRANSACTION_TIMEOUT_MS: u32 = 2_000;
+/// The same limit while fetching a browser window's whole tree in one
+/// call ([`fetch_browser_tree`]): big pages have taken up to 5.1 s (2 of
 /// 10,600 bench fetches took over 5 s; a fetch that times out falls back
-/// to the node-by-node walk). Without a limit, a call into an app that
-/// stopped responding waited until it answered again: 131 s once.
-pub const UIA_TRANSACTION_TIMEOUT_MS: u32 = 5_000;
+/// to the node-by-node walk).
+pub const UIA_BROWSER_FETCH_TIMEOUT_MS: u32 = 5_000;
 
 /// UI Automation's "the call timed out" error (`UIA_E_TIMEOUT`).
 const UIA_E_TIMEOUT: i32 = 0x8013_1505_u32 as i32;
@@ -2045,10 +2051,26 @@ fn fetch_browser_tree(automation: &UIAutomation, handle: Handle) -> anyhow::Resu
     req.set_tree_scope(uiautomation::types::TreeScope::Subtree)?;
     // Same view as the hop-by-hop walk's `get_control_view_walker`.
     req.set_tree_filter(automation.get_control_view_condition()?)?;
-    let _s = tel_span!("fetch_tree").entered();
-    automation
-        .element_from_handle_build_cache(handle, &req)
-        .context("fetching the browser tree")
+    // A longer limit for this one call; each client is used by one
+    // thread at a time, so nothing else sees it.
+    let longer = set_uia_timeouts(
+        automation,
+        UIA_CONNECTION_TIMEOUT_MS,
+        UIA_BROWSER_FETCH_TIMEOUT_MS,
+    )
+    .is_ok();
+    let fetched = {
+        let _s = tel_span!("fetch_tree").entered();
+        automation.element_from_handle_build_cache(handle, &req)
+    };
+    if longer {
+        let _ = set_uia_timeouts(
+            automation,
+            UIA_CONNECTION_TIMEOUT_MS,
+            UIA_TRANSACTION_TIMEOUT_MS,
+        );
+    }
+    fetched.context("fetching the browser tree")
 }
 
 /// [`walk_recurse`] over a tree fetched by [`fetch_browser_tree`]:
