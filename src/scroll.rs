@@ -25,6 +25,7 @@ use std::collections::HashSet;
 
 use crate::input::{Chord, Key, KeyEvent, Mods, NamedKey};
 use crate::keyboard::{PhysKey, Row};
+use crate::keymap::{ScrollAction, ScrollKeymap, SCROLL_KEY_G};
 use crate::model::Bounds;
 
 /// One scrollable region of the target window.
@@ -38,7 +39,7 @@ pub struct Area {
     pub can_v: bool,
 }
 
-/// A scroll direction (`h j k l`).
+/// A scroll direction (`h j k l` by default, see [`ScrollKeymap`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
 pub enum Dir {
@@ -185,25 +186,11 @@ const fn phys(row: Row, col: i8) -> Key {
     Key::Phys(PhysKey::new(row, col))
 }
 
-const KEY_H: Key = phys(Row::Home, 5);
-const KEY_J: Key = phys(Row::Home, 6);
-const KEY_K: Key = phys(Row::Home, 7);
-const KEY_L: Key = phys(Row::Home, 8);
-const KEY_D: Key = phys(Row::Home, 2);
-const KEY_G: Key = phys(Row::Home, 4);
-const KEY_U: Key = phys(Row::Top, 6);
+// The fixed keys. The rebindable ones (directions, half page) are in
+// `ScrollMode::keys`.
+const KEY_G: Key = Key::Phys(SCROLL_KEY_G);
 const KEY_N: Key = phys(Row::Bottom, 5);
 const KEY_P: Key = phys(Row::Top, 9);
-
-fn dir_of(key: Key) -> Option<Dir> {
-    match key {
-        KEY_H => Some(Dir::Left),
-        KEY_J => Some(Dir::Down),
-        KEY_K => Some(Dir::Up),
-        KEY_L => Some(Dir::Right),
-        _ => None,
-    }
-}
 
 /// `1`–`9` on the number row → area index `0`–`8`.
 fn digit_index(key: Key) -> Option<usize> {
@@ -222,6 +209,8 @@ pub struct ScrollMode {
     areas: Vec<Area>,
     active: usize,
     chords: Chords,
+    /// The rebindable keys.
+    keys: ScrollKeymap,
     /// Direction keys currently held (pressed in this session).
     held: [bool; 4],
     pending_g: bool,
@@ -242,11 +231,12 @@ pub struct ScrollMode {
 impl ScrollMode {
     /// A new session. `held` is the real modifier state when the mode
     /// started (the hotkey's own Ctrl+Alt are usually still down).
-    pub fn new(chords: Chords, held: Mods) -> Self {
+    pub fn new(chords: Chords, keys: ScrollKeymap, held: Mods) -> Self {
         Self {
             areas: Vec::new(),
             active: 0,
             chords,
+            keys,
             held: [false; 4],
             pending_g: false,
             unused_streak: 0,
@@ -320,7 +310,7 @@ impl ScrollMode {
 
         if !ev.down {
             let mut fx = Vec::new();
-            if let Some(dir) = dir_of(ev.key) {
+            if let Some(dir) = self.dir_of(ev.key) {
                 if std::mem::take(&mut self.held[dir.index()]) {
                     fx.push(Effect::KeyMotion {
                         dir,
@@ -352,6 +342,10 @@ impl ScrollMode {
             self.swallowed.insert(ev.key);
         }
         (verdict, fx)
+    }
+
+    fn dir_of(&self, key: Key) -> Option<Dir> {
+        self.keys.action_for(key).and_then(ScrollAction::dir)
     }
 
     fn on_modifier(&mut self, ev: KeyEvent) -> Vec<Effect> {
@@ -427,19 +421,39 @@ impl ScrollMode {
         }
 
         let shift = ev.mods.shift;
-        let fx = match ev.key {
-            Key::Named(NamedKey::Esc) => self.exit(ExitReason::Esc),
-            k if dir_of(k).is_some() => {
-                let dir = dir_of(k).unwrap_or(Dir::Down);
+        let fx = match (ev.key, self.keys.action_for(ev.key)) {
+            (_, Some(ScrollAction::HalfDown)) => Some(vec![Effect::Jump(Jump::HalfDown)]),
+            (_, Some(ScrollAction::HalfUp)) => Some(vec![Effect::Jump(Jump::HalfUp)]),
+            (_, Some(action)) => {
+                let dir = action.dir().unwrap_or(Dir::Down);
                 self.held[dir.index()] = true;
-                vec![Effect::KeyMotion {
+                Some(vec![Effect::KeyMotion {
                     dir,
                     down: true,
                     fast: self.fast,
-                }]
+                }])
             }
-            KEY_D => vec![Effect::Jump(Jump::HalfDown)],
-            KEY_U => vec![Effect::Jump(Jump::HalfUp)],
+            (key, None) => self.on_fixed_key(key, shift, pending_g),
+        };
+        match fx {
+            Some(fx) => {
+                self.unused_streak = 0;
+                (Verdict::Swallow, fx)
+            }
+            None => {
+                self.unused_streak += 1;
+                if self.unused_streak >= UNUSED_KEYS_TO_EXIT {
+                    return (Verdict::Swallow, self.exit(ExitReason::UnusedKeys));
+                }
+                (Verdict::Swallow, Vec::new())
+            }
+        }
+    }
+
+    /// A press of a key the keymap doesn't bind. `None` = an unused key.
+    fn on_fixed_key(&mut self, key: Key, shift: bool, pending_g: bool) -> Option<Vec<Effect>> {
+        Some(match key {
+            Key::Named(NamedKey::Esc) => self.exit(ExitReason::Esc),
             KEY_G if shift => vec![Effect::Jump(Jump::Bottom)],
             KEY_G if pending_g => vec![Effect::Jump(Jump::Top)],
             KEY_G => {
@@ -458,16 +472,8 @@ impl ScrollMode {
                     Vec::new()
                 }
             }
-            _ => {
-                self.unused_streak += 1;
-                if self.unused_streak >= UNUSED_KEYS_TO_EXIT {
-                    return (Verdict::Swallow, self.exit(ExitReason::UnusedKeys));
-                }
-                return (Verdict::Swallow, Vec::new());
-            }
-        };
-        self.unused_streak = 0;
-        (Verdict::Swallow, fx)
+            _ => return None,
+        })
     }
 
     fn step_area(&mut self, forward: bool) -> Vec<Effect> {
@@ -839,6 +845,12 @@ mod tests {
     const SHIFT: Key = Key::Named(NamedKey::Shift);
     const CTRL: Key = Key::Named(NamedKey::Ctrl);
     const ALT: Key = Key::Named(NamedKey::Alt);
+    const KEY_H: Key = phys(Row::Home, 5);
+    const KEY_J: Key = phys(Row::Home, 6);
+    const KEY_K: Key = phys(Row::Home, 7);
+    const KEY_L: Key = phys(Row::Home, 8);
+    const KEY_D: Key = phys(Row::Home, 2);
+    const KEY_U: Key = phys(Row::Top, 6);
     const KEY_X: Key = phys(Row::Bottom, 1);
     const KEY_C: Key = phys(Row::Bottom, 2);
     const KEY_1: Key = phys(Row::Number, 0);
@@ -900,7 +912,10 @@ mod tests {
 
     impl Rig {
         fn new() -> Self {
-            let mut mode = ScrollMode::new(chords(), Mods::NONE);
+            Self::with_keys(ScrollKeymap::default())
+        }
+        fn with_keys(keys: ScrollKeymap) -> Self {
+            let mut mode = ScrollMode::new(chords(), keys, Mods::NONE);
             mode.on_areas(vec![area(0), area(1), area(2)], 0);
             Self {
                 mode,
@@ -1218,6 +1233,97 @@ mod tests {
         }
     }
 
+    // ---- rebound keys (`[scroll.keys]`) ----
+
+    /// The owner's map: directions on `y u i o`, half page up on `p`.
+    fn yuio_rig() -> Rig {
+        use crate::config::{KeyList, ScrollKeyNames};
+        let one = |c: &str| Some(KeyList::One(c.into()));
+        let names = ScrollKeyNames {
+            left: one("y"),
+            down: one("u"),
+            up: one("i"),
+            right: one("o"),
+            half_up: one("p"),
+            ..ScrollKeyNames::default()
+        };
+        let keys = ScrollKeymap::from_config(&names, &crate::keyboard::Layout::qwerty()).unwrap();
+        Rig::with_keys(keys)
+    }
+
+    const KEY_Y: Key = phys(Row::Top, 5);
+    const KEY_I: Key = phys(Row::Top, 7);
+    const KEY_O: Key = phys(Row::Top, 8);
+    const KEY_P_PLAIN: Key = phys(Row::Top, 9);
+
+    #[test]
+    fn rebound_directions_press_hold_and_release() {
+        let mut r = yuio_rig();
+        for (key, dir) in [
+            (KEY_Y, Dir::Left),
+            (KEY_U, Dir::Down),
+            (KEY_I, Dir::Up),
+            (KEY_O, Dir::Right),
+        ] {
+            let (v, fx) = r.ev(key, true);
+            assert_eq!(v, Verdict::Swallow);
+            assert_eq!(
+                fx,
+                vec![Effect::KeyMotion {
+                    dir,
+                    down: true,
+                    fast: false
+                }]
+            );
+            // Auto-repeat while held: swallowed, no new effects.
+            assert_eq!(r.ev(key, true), (Verdict::Swallow, vec![]));
+            let (v, fx) = r.ev(key, false);
+            assert_eq!(v, Verdict::Swallow);
+            assert_eq!(
+                fx,
+                vec![Effect::KeyMotion {
+                    dir,
+                    down: false,
+                    fast: false
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn rebound_keys_with_shift_are_fast_and_jumps_move() {
+        let mut r = yuio_rig();
+        r.ev(SHIFT, true);
+        assert_eq!(
+            r.ev(KEY_U, true).1,
+            vec![Effect::KeyMotion {
+                dir: Dir::Down,
+                down: true,
+                fast: true
+            }]
+        );
+        r.ev(KEY_U, false);
+        r.ev(SHIFT, false);
+        assert_eq!(r.tap(KEY_D).1, vec![Effect::Jump(Jump::HalfDown)]);
+        assert_eq!(r.tap(KEY_P_PLAIN).1, vec![Effect::Jump(Jump::HalfUp)]);
+        // g g still goes to the top.
+        assert_eq!(r.tap(KEY_G).1, vec![]);
+        assert_eq!(r.tap(KEY_G).1, vec![Effect::Jump(Jump::Top)]);
+        // Ctrl+P still switches areas, though plain p is half page up.
+        r.ev(CTRL, true);
+        assert_eq!(r.tap(KEY_P_PLAIN).1, vec![Effect::SelectArea(2)]);
+        r.ev(CTRL, false);
+    }
+
+    #[test]
+    fn the_old_hjkl_keys_are_unused_after_rebinding() {
+        let mut r = yuio_rig();
+        assert_eq!(r.tap(KEY_H), (Verdict::Swallow, vec![], Verdict::Swallow));
+        assert_eq!(r.tap(KEY_J).1, vec![]);
+        assert_eq!(r.tap(KEY_K).1, vec![Effect::Exit(ExitReason::UnusedKeys)]);
+        let _ = KEY_L;
+    }
+
     // ---- session start: the hotkey's own keys are still held ----
 
     /// Seed a session the way the hook does after `Ctrl+Alt+J`: Ctrl, Alt
@@ -1228,7 +1334,7 @@ mod tests {
             alt: true,
             ..Mods::NONE
         };
-        let mut mode = ScrollMode::new(chords(), held);
+        let mut mode = ScrollMode::new(chords(), ScrollKeymap::default(), held);
         let mut t = KeyTracker::new();
         t.track(CTRL, true);
         t.track(ALT, true);

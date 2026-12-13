@@ -27,6 +27,7 @@ pub mod config;
 pub mod hint;
 pub mod input;
 pub mod keyboard;
+pub mod keymap;
 pub mod layout_order;
 pub mod model;
 pub mod scroll;

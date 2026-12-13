@@ -956,8 +956,9 @@ fn enter_scroll(rig: &mut Rig) -> Result<Option<(isize, (i32, i32))>> {
     Ok(Some((indicator, saved)))
 }
 
-/// Scroll mode: `j` (or `k`, every other repeat, so the box never runs
-/// out of room) scrolls the box under the pointer and doesn't reach the
+/// Scroll mode: `j`, `k`, then the rebound `u` and `i` in turn (down and
+/// up alternate, so the box never runs out of room) scroll the box under
+/// the pointer and doesn't reach the
 /// page as a key; Esc ends the mode (the indicator closes) without
 /// reaching the page either.
 fn scroll_basic(rig: &mut Rig, rep: usize) -> CaseResult {
@@ -965,7 +966,9 @@ fn scroll_basic(rig: &mut Rig, rep: usize) -> CaseResult {
     let Some((indicator, saved)) = enter_scroll(rig)? else {
         fail!("no scroll indicator");
     };
-    let keys = if rep % 2 == 0 { "jjj" } else { "kkk" };
+    // `j k` are default keys, `u i` rebound ones (`[scroll.keys]` in
+    // bench/config/check.toml).
+    let keys = ["jjj", "kkk", "uuu", "iii"][rep % 4];
     input::type_text(keys)?;
     let scroll0 = num(&s0, "scroll");
     pump_until_every(Duration::from_secs(1), Duration::from_millis(20), || {

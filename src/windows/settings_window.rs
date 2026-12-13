@@ -453,7 +453,17 @@ mod tips {
         "Global hotkey to switch between top-level windows.\n\nSame chord syntax as Pick element.";
     pub const OPEN_SETTINGS: &str =
         "Global hotkey to open this settings window.\n\nSame chord syntax as Pick element.";
-    pub const SCROLL_MODE: &str = "Global hotkey to turn scroll mode on and off.\n\nIn scroll mode: h j k l scroll (hold to glide, Shift for fast), d / u half a page, g g / G top / bottom, Tab or 1-9 switch area, Esc exits. Speed is set in config.toml under [scroll].\n\nSame chord syntax as Pick element.";
+    /// Scroll mode's tooltip, naming its keys as they are configured and
+    /// as the user's layout types them.
+    pub fn scroll_mode(config: &crate::config::Config) -> String {
+        let layout = crate::windows::shell::resolve_layout(&config.keyboard);
+        let keys = crate::keymap::ScrollKeymap::from_config(&config.scroll.keys, &layout)
+            .unwrap_or_default();
+        format!(
+            "Global hotkey to turn scroll mode on and off.\n\nIn scroll mode: {}, g g / G top / bottom, Tab or 1-9 switch area, Esc exits. Keys and speed are set in config.toml under [scroll].\n\nSame chord syntax as Pick element.",
+            keys.describe(&layout)
+        )
+    }
     pub const STRATEGY: &str = "How hint labels are allocated.\n\n• Shortest first — minimizes average keystrokes (Vimium-style).\n• Fixed length — every label has the same length; predictable but longer.";
     pub const ORDER: &str = "Where the shortest (one-key) hints are placed.\n\n• Center of window — labels radiate out from the middle of the window, where your eyes usually are.\n• Mouse cursor — labels radiate out from the pointer.\n• Reading order — top-left first (the previous behaviour).";
     pub const PRESET: &str = "Built-in alphabet preset. Keys follow your keyboard layout (e.g. the home row is aoeuidhtn on Dvorak) and are ordered strongest finger first — index, middle, ring, pinky, then sideways stretches; home row before top and bottom rows — so the closest targets get the easiest keys (f, j… on QWERTY). Custom additions keep the order you type them.\n\n• Home row — the default; minimal hand travel.\n• Home row + extended — adds ; ' for 11 keys.\n• Alphanumeric — letters + digits, 36 keys.\n• Letters only — full A-Z.\n• Custom — uses the Custom alphabet field below verbatim.";
@@ -577,7 +587,7 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
         y,
         LEFT_FIELD_W,
     );
-    add_tip(tooltip, hwnd, scroll_mode, tips::SCROLL_MODE);
+    add_tip(tooltip, hwnd, scroll_mode, &tips::scroll_mode(initial));
     y += ROW_H + SECTION_GAP;
 
     create_section(
@@ -1158,7 +1168,7 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
         window_font_auto,
         launch_startup,
         initial_colors: initial.colors.clone(),
-        initial_scroll: initial.scroll,
+        initial_scroll: initial.scroll.clone(),
         saved_config: None,
     });
     STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -2022,7 +2032,7 @@ fn collect_config() -> Option<(Config, bool)> {
                 layout: layout_choice,
                 geometry,
             },
-            scroll: st.initial_scroll,
+            scroll: st.initial_scroll.clone(),
         };
         Some((cfg, launch_startup))
     })

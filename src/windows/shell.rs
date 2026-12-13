@@ -35,6 +35,7 @@ use crate::app::{
     ReqId, Request, SearchRequest, Snapshot,
 };
 use crate::config::{Config, HintConfig, KeyboardConfig, ScopeMode};
+use crate::keymap::{ScrollKeymap, ScrollKeysError};
 use crate::model::{Element, Role};
 use crate::scroll::{Chords, ExitReason, PickKind};
 use crate::telemetry::PickTrace;
@@ -207,11 +208,7 @@ impl Runtime {
 /// [`Shell::refresh_engine_for_layout`]).
 fn build_hint_engine(hints: &HintConfig, keyboard: &KeyboardConfig) -> (HintEngine, isize) {
     let layout_id = crate::windows::keyboard_layout::last_layout_id();
-    let detected = match keyboard.layout {
-        crate::LayoutChoice::Auto => crate::windows::keyboard_layout::detect(),
-        _ => None,
-    };
-    let layout = crate::Layout::resolve(keyboard.layout, detected);
+    let layout = resolve_layout(keyboard);
     let alphabet = crate::alphabet_presets::build_alphabet_for(hints, &layout, keyboard.geometry);
     tracing::debug!(%alphabet, "hint alphabet resolved");
     // Finger per alphabet character, via the key the user actually presses.
@@ -245,6 +242,25 @@ pub fn notify_hotkey_conflicts(conflicts: &[HotkeyConflict]) {
             "Some hotkeys couldn't be registered:\n\n{body}\n\n\
             Open Settings to choose a different chord."
         ),
+    );
+}
+
+/// The layout hint labels and key names use: the `layout` setting, where
+/// `auto` reads the last captured Windows layout.
+pub fn resolve_layout(keyboard: &KeyboardConfig) -> crate::Layout {
+    let detected = match keyboard.layout {
+        crate::LayoutChoice::Auto => crate::windows::keyboard_layout::detect(),
+        _ => None,
+    };
+    crate::Layout::resolve(keyboard.layout, detected)
+}
+
+/// Tell the user `[scroll.keys]` can't be used. `outcome` says which keys
+/// scroll mode uses instead.
+fn notify_scroll_keys_error(error: &ScrollKeysError, outcome: &str) {
+    notification::warn(
+        "jumpkey: scroll keys not changed",
+        &format!("{error}\n\n{outcome}. Fix config.toml and save it again to apply it."),
     );
 }
 
@@ -298,6 +314,12 @@ pub struct Shell {
     scroll: Option<ScrollSession>,
     /// Created on first use and kept.
     scroll_indicator: Option<Indicator>,
+    /// Scroll mode's keys: `[scroll.keys]` as last resolved without an
+    /// error (the defaults until then).
+    scroll_keys: ScrollKeymap,
+    /// The Windows layout `scroll_keys` was resolved for (see
+    /// `start_scroll`).
+    scroll_keys_layout: isize,
 }
 
 impl Shell {
@@ -311,7 +333,7 @@ impl Shell {
         uia: UiaWorker,
         input: InputThread,
     ) -> Self {
-        Self {
+        let mut shell = Self {
             config,
             runtime,
             hotkeys,
@@ -330,7 +352,25 @@ impl Shell {
             pending_trace: None,
             scroll: None,
             scroll_indicator: None,
+            scroll_keys: ScrollKeymap::default(),
+            scroll_keys_layout: crate::windows::keyboard_layout::last_layout_id(),
+        };
+        if let Err(e) = shell.resolve_scroll_keys() {
+            notify_scroll_keys_error(&e, "Scroll mode uses its default keys");
         }
+        shell
+    }
+
+    /// Resolve `[scroll.keys]` through the current layout into
+    /// `scroll_keys`. On an error `scroll_keys` stays as it was.
+    fn resolve_scroll_keys(&mut self) -> Result<(), ScrollKeysError> {
+        let names = &self.config.scroll.keys;
+        self.scroll_keys = if names.is_empty() {
+            ScrollKeymap::default()
+        } else {
+            ScrollKeymap::from_config(names, &resolve_layout(&self.config.keyboard))?
+        };
+        Ok(())
     }
 
     /// Hand the driver everything queued since the last call: the
@@ -775,11 +815,24 @@ impl Shell {
             }
         }
         let chords = chords_of(&self.config);
+        // Keys are named by characters, so they follow the target's
+        // layout: re-resolve when it changed. (The defaults are
+        // positions and need no layout.)
+        if !self.config.scroll.keys.is_empty() {
+            let layout = crate::windows::keyboard_layout::capture_active_layout();
+            if layout != self.scroll_keys_layout {
+                self.scroll_keys_layout = layout;
+                if let Err(e) = self.resolve_scroll_keys() {
+                    tracing::warn!(error = %e, "scroll keys don't fit this layout; keeping the previous ones");
+                }
+            }
+        }
         // SAFETY: no preconditions.
         let main_thread = unsafe { GetCurrentThreadId() };
         match ScrollSession::start(
             &self.input,
             chords,
+            self.scroll_keys.clone(),
             self.config.scroll.motion(),
             main_thread,
             WM_USER_SCROLL,
@@ -891,7 +944,16 @@ impl Shell {
                 s.set_motion(new_config.scroll.motion());
             }
         }
+        let keys_changed = new_config.scroll.keys != self.config.scroll.keys
+            || new_config.keyboard != self.config.keyboard;
         self.config = new_config.clone();
+        // A running session keeps the keys it started with.
+        if keys_changed {
+            self.scroll_keys_layout = crate::windows::keyboard_layout::last_layout_id();
+            if let Err(e) = self.resolve_scroll_keys() {
+                notify_scroll_keys_error(&e, "Scroll mode keeps its previous keys");
+            }
+        }
 
         if announce {
             notification::info(

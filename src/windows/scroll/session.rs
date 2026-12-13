@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, PostThreadMessageW, SetCursorPos,
 };
 
+use crate::keymap::ScrollKeymap;
 use crate::model::Bounds;
 use crate::scroll::{
     arrange_areas, Area, Chords, Effect, ExitReason, FirstFrom, MotionConfig, PickKind,
@@ -92,6 +93,7 @@ impl ScrollSession {
     pub fn start(
         input: &InputThread,
         chords: Chords,
+        keys: ScrollKeymap,
         motion: MotionConfig,
         main_thread_id: u32,
         wake_message: u32,
@@ -123,6 +125,7 @@ impl ScrollSession {
         let hook = input
             .enter_scroll(HookConfig {
                 chords,
+                keys,
                 main_thread_id,
                 wake_message,
                 foreground: target,
