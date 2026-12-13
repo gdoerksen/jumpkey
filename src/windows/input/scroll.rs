@@ -30,15 +30,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{held_mods, same_top_level, send_masked_alt_release, Link};
 use crate::input::{Key, KeyEvent, KeyTracker, NamedKey};
+use crate::keymap::ScrollKeymap;
 use crate::scroll::{Area, Chords, Effect, ExitReason, ScrollMode, Verdict};
 use crate::windows::keyboard_layout::{is_key_down, key_from_ll};
 use crate::windows::scroll::engine::{RealMods, MOD_LCTRL, MOD_LSHIFT, MOD_RCTRL, MOD_RSHIFT};
 
 /// What starting a session needs from the caller.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct HookConfig {
     /// jumpkey's hotkeys, matched in the hook.
     pub chords: Chords,
+    /// The rebindable scroll keys.
+    pub keys: ScrollKeymap,
     /// Thread to wake when effects are queued (jumpkey's main thread).
     pub main_thread_id: u32,
     /// Thread message posted to `main_thread_id` with each batch of
@@ -113,6 +116,7 @@ impl Drop for ScrollHook {
 /// are in.
 pub(super) struct Setup {
     pub(super) chords: Chords,
+    pub(super) keys: ScrollKeymap,
     pub(super) out: Sender<Effect>,
     pub(super) main_tid: u32,
     pub(super) wake: u32,
@@ -133,7 +137,7 @@ impl Setup {
     pub(super) fn into_state(self) -> ScrollState {
         let held = held_mods();
         let mut tracker = KeyTracker::new();
-        let mut mode = ScrollMode::new(self.chords, held);
+        let mut mode = ScrollMode::new(self.chords, self.keys, held);
         // Feed held modifiers as presses so their auto-repeats are
         // recognised as repeats.
         for (on, key) in [

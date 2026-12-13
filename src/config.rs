@@ -48,7 +48,7 @@ pub struct Config {
 /// through the Windows "lines per wheel notch" setting so scroll mode
 /// feels like the user's own mouse wheel. Out-of-range values are
 /// clamped when applied ([`crate::scroll::MotionConfig::clamped`]).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ScrollConfig {
     /// Lines one tap of `h j k l` scrolls. Default `3` (one wheel notch
@@ -62,6 +62,63 @@ pub struct ScrollConfig {
     pub hold_ms: u32,
     /// Time (ms) to ramp up to full glide speed. Default `150`.
     pub ramp_ms: u32,
+    /// Rebound keys (`[scroll.keys]`). Left out of the file when empty.
+    #[serde(skip_serializing_if = "ScrollKeyNames::is_empty")]
+    pub keys: ScrollKeyNames,
+}
+
+/// Scroll mode keys (`[scroll.keys]`), each named by the character it
+/// types in the user's keyboard layout. Actions left out keep their
+/// default key (the `h j k l d u` positions). Resolved and checked by
+/// [`crate::keymap::ScrollKeymap::from_config`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScrollKeyNames {
+    /// Scroll left. Default `h`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left: Option<KeyList>,
+    /// Scroll down. Default `j`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub down: Option<KeyList>,
+    /// Scroll up. Default `k`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub up: Option<KeyList>,
+    /// Scroll right. Default `l`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub right: Option<KeyList>,
+    /// Half a page down. Default `d`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub half_down: Option<KeyList>,
+    /// Half a page up. Default `u`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub half_up: Option<KeyList>,
+}
+
+impl ScrollKeyNames {
+    /// No action rebound.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One key (`down = "u"`) or several (`down = ["u", "n"]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum KeyList {
+    /// A single key.
+    One(String),
+    /// Several keys for the same action.
+    Many(Vec<String>),
+}
+
+impl KeyList {
+    /// The key names, one or many.
+    pub fn names(&self) -> &[String] {
+        match self {
+            Self::One(name) => std::slice::from_ref(name),
+            Self::Many(names) => names,
+        }
+    }
 }
 
 impl Default for ScrollConfig {
@@ -72,6 +129,7 @@ impl Default for ScrollConfig {
             fast_multiplier: 3,
             hold_ms: 150,
             ramp_ms: 150,
+            keys: ScrollKeyNames::default(),
         }
     }
 }
@@ -515,6 +573,29 @@ mod tests {
         }
         .motion();
         assert!(m.speed >= 1.0, "clamped");
+    }
+
+    #[test]
+    fn scroll_keys_parse_and_round_trip() {
+        let text = "[scroll]\nspeed = 80\n\n[scroll.keys]\nleft = \"y\"\ndown = [\"u\", \"n\"]\n";
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(cfg.scroll.speed, 80);
+        assert_eq!(cfg.scroll.keys.left, Some(KeyList::One("y".into())));
+        assert_eq!(
+            cfg.scroll.keys.down,
+            Some(KeyList::Many(vec!["u".into(), "n".into()]))
+        );
+        assert_eq!(cfg.scroll.keys.up, None);
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+        // A typo in an action name is an error, not silently ignored.
+        assert!(toml::from_str::<Config>("[scroll.keys]\ndwon = \"u\"\n").is_err());
+    }
+
+    #[test]
+    fn unbound_scroll_keys_stay_out_of_the_file() {
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!text.contains("[scroll.keys]"), "{text}");
     }
 
     #[test]

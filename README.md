@@ -154,7 +154,9 @@ Yellow badges = element picker (will *invoke* the control). Orange badges = wind
 
 Scroll mode also ends when you click the mouse (the click still goes through), switch windows, lock the PC, or press a pick hotkey (the pick then runs). Other letters are swallowed so they don't type into the app; three of them in a row end scroll mode. Shortcuts with `Ctrl`, `Alt` or `Win` (like `Ctrl + C` or `Alt + Tab`) reach the app as usual. The mouse wheel keeps working. The pointer moves into the area being scrolled and goes back when scroll mode ends, unless you moved the mouse yourself.
 
-Keys are physical positions, so `h j k l` stay on the home row on Dvorak, Colemak and other layouts. Scroll mode doesn't work in windows running as administrator. In browsers, only scroll areas the page exposes to accessibility tools get a number; any other area still scrolls when the pointer is over it. Speed is set in `config.toml` under `[scroll]` and applies immediately.
+The default keys are physical positions, so `h j k l` stay on the home row on Dvorak, Colemak and other layouts (the scroll mode tooltip in Settings shows them as your layout types them). Scroll mode doesn't work in windows running as administrator. In browsers, only scroll areas the page exposes to accessibility tools get a number; any other area still scrolls when the pointer is over it. Speed is set in `config.toml` under `[scroll]` and applies immediately.
+
+You can move the direction and half-page keys under `[scroll.keys]` in `config.toml`, for example onto `y u i o` if your home-row keys are modifiers when held. Name each key by the character it types in your keyboard layout (the layout setting in Settings), give one key or a list (`down = ["u", "n"]`), and leave out the ones you want to keep. jumpkey checks the table when you save: if two actions share a key, or a key is one scroll mode already uses (`g`, `1`–`9`), it shows a message and keeps the previous keys. The other keys (`g`, `Tab`, the arrows, the digits, `Esc`) stay as they are.
 
 ### Web browsers
 
@@ -224,6 +226,14 @@ speed           = 40                     # lines per second while a key is held
 fast_multiplier = 3                      # Shift multiplies step and speed by this
 hold_ms         = 150                    # hold a key this long to start gliding
 ramp_ms         = 150                    # time to reach full speed
+
+# [scroll.keys]                          # move scroll mode's keys; name each by the character
+# left      = "y"                        #   your layout types. Left out = default (h j k l d u)
+# down      = "u"
+# up        = "i"
+# right     = "o"
+# half_down = "d"
+# half_up   = "p"                        # u is taken by down here, so half_up moves too
 
 [colors.element]
 badge_bg     = "#FFE500"  # leave empty to keep the default

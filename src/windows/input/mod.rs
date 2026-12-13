@@ -172,6 +172,7 @@ impl InputThread {
         let real_mods = Arc::new(AtomicU8::new(0));
         let setup = scroll::Setup {
             chords: cfg.chords,
+            keys: cfg.keys,
             out: fx_tx,
             main_tid: cfg.main_thread_id,
             wake: cfg.wake_message,
@@ -680,6 +681,7 @@ mod tests {
                 pick_window: None,
                 open_settings: None,
             },
+            keys: Default::default(),
             // SAFETY: no preconditions.
             main_thread_id: unsafe { GetCurrentThreadId() },
             wake_message: WM_APP + 0x77,

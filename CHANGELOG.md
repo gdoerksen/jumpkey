@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - **Settings:**
         - The hotkey is in Settings and the tray menu.
         - Speed is in a new `[scroll]` section in `config.toml` (`step`, `speed`, `fast_multiplier`, `hold_ms`, `ramp_ms`), applied as soon as you save the file.
+        - The direction and half-page keys can be moved in `[scroll.keys]` (for example `left = "y"`), for keyboards whose home-row keys act as modifiers when held. Keys are named by the character they type in your layout. A clash or an unusable key shows a message and keeps the previous keys. The Settings tooltip lists the keys as your layout types them.
     - **Limits:**
         - It doesn't work in windows running as administrator.
         - In Chromium browsers only scroll areas exposed to accessibility tools get a number.

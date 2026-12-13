@@ -26,7 +26,7 @@ page. The harness reads only that page's title.
 | `switch-to-window-pick` | Window hotkey while the element picker's labels show, then types another window's label | That window comes to the front (the hook passes the window hotkey on as `WM_HOTKEY`, which gives jumpkey the right to bring a window to the front) |
 | `lone-alt` | On the Win32 check window, taps Alt alone while labels show | The window never enters menu-bar mode |
 | `menu-win32` | Opens a popup menu on the check window, then shows labels and presses Esc | The menu stays open while labels show and after Esc |
-| `scroll-basic` | Scroll mode with the pointer over the page's scroll box, `j` three times, then Esc | The box scrolled, no key or Esc reached the page, and the indicator closed |
+| `scroll-basic` | Scroll mode with the pointer over the page's scroll box, one key three times, then Esc. The key cycles through `j`, `k` (defaults) and `u`, `i` (rebound in `check.toml`'s `[scroll.keys]`) | The box scrolled, no key or Esc reached the page, and the indicator closed |
 | `scroll-to-pick` | The element hotkey during scroll mode | Scroll mode ends (the indicator closes) and the element picker labels the page |
 | `precheck-moved` | Fills the cache, moves the page's "mover" button (`m`), presses again within the cache lifetime and types the mover's label at its old place | Nothing is clicked; fresh labels show (a second search, without the cache) and the mover's new label clicks it |
 | `precheck-fresh-moved` | Asks the page to move the mover in 400 ms (`n`), presses the hotkey, waits for the move while labels show, then types the mover's label | The mover is clicked at once (fresh labels: still the element picked), with no second search |

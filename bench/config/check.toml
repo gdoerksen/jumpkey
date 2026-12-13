@@ -14,5 +14,12 @@ scroll_mode = "Ctrl+Shift+F9"
 [scope]
 mode = "active_window"
 
+# Scroll keys: the defaults plus a rebound pair, so `scroll-basic` tests
+# both (`j k` and `u i`). Half page up moves off `u` to make room.
+[scroll.keys]
+down = ["j", "u"]
+up = ["k", "i"]
+half_up = "p"
+
 [startup]
 launch_at_startup = false
