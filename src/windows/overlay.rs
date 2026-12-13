@@ -55,9 +55,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClassInfoExW, GetSystemMetrics, LoadCursorW,
     RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_MOUSEACTIVATE, WM_PAINT,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::label_text::{Coverage, Font, LabelText, Role, TextItem};
@@ -1563,6 +1565,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         // UpdateLayeredWindow). Swallow it so DefWindowProcW doesn't try
         // to BeginPaint/EndPaint on the layered surface.
         WM_PAINT => LRESULT(0),
+        // WS_EX_TRANSPARENT already sends the mouse through; never
+        // activate on a click regardless.
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -1601,10 +1606,13 @@ unsafe fn virtual_screen_rect() -> (i32, i32, i32, i32) {
 }
 
 /// One pick's labels on screen, driven by the main loop: [`show`],
-/// [`set_typed`] as the user types, [`hide`]. The overlay still takes
-/// focus (until roadmap step 6 PR 4b), but its keys, and the click,
-/// wheel or focus change that cancel a pick, come from the input
-/// thread's keyboard and mouse hooks (`crate::windows::input`).
+/// [`set_typed`] as the user types, [`hide`]. The overlay never takes
+/// focus or the mouse: the app underneath keeps both (menus stay open,
+/// the caret stays put), and the keys, and the click, wheel or focus
+/// change that cancel a pick, come from the input thread's keyboard and
+/// mouse hooks (`crate::windows::input`). The one exception is a target
+/// the hooks can't see into (an elevated window): `show(.., activate:
+/// true)` then takes focus, so the keys come to jumpkey instead.
 ///
 /// The HWND, off-screen DIB and memory DC are created on the first
 /// [`show`] and reused, so only the first pick pays the window
@@ -1630,9 +1638,10 @@ impl PickOverlay {
         self.state.is_some()
     }
 
-    /// Draw `hints` and show them, taking focus. Replaces labels that
+    /// Draw `hints` and show them without taking focus, or taking it
+    /// when `activate` (see the type's docs). Replaces labels that
     /// already show.
-    pub fn show(&mut self, hints: Vec<Hint>, style: HintStyle) -> Result<()> {
+    pub fn show(&mut self, hints: Vec<Hint>, style: HintStyle, activate: bool) -> Result<()> {
         self.hide();
         if hints.is_empty() {
             return Ok(());
@@ -1654,15 +1663,24 @@ impl PickOverlay {
             // Pixels handed to DWM (UpdateLayeredWindow) but not yet shown.
             crate::tel_event!("first_ulw");
             {
-                // SW_SHOWNOACTIVATE keeps the focused app visually
-                // unchanged underneath; SetForegroundWindow + SetFocus
-                // still activate the overlay (no-activate comes in PR
-                // 4b). The keys reach jumpkey through the hook either
-                // way.
-                let _s = crate::tel_span!("show_focus").entered();
+                let _s = crate::tel_span!("show", activated = activate).entered();
                 let _ = ShowWindow(surface.hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetForegroundWindow(surface.hwnd);
-                let _ = SetFocus(surface.hwnd);
+                // Above any topmost window that came up since the last
+                // pick, still without activating.
+                let _ = SetWindowPos(
+                    surface.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                if activate {
+                    // Allowed: jumpkey just received the hotkey.
+                    let _ = SetForegroundWindow(surface.hwnd);
+                    let _ = SetFocus(surface.hwnd);
+                }
             }
             crate::tel_event!("shown");
         }
@@ -1731,7 +1749,10 @@ impl PersistentOverlay {
         let (vx, vy, vw, vh) = virtual_screen_rect();
 
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            // NOACTIVATE: showing or clicking never takes focus from the
+            // user's app. TRANSPARENT: clicks reach the app underneath
+            // (a click cancels the pick through the mouse hook).
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             CLASS_NAME,
             WINDOW_TITLE,
             WS_POPUP,

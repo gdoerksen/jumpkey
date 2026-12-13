@@ -22,6 +22,8 @@ page. The harness reads only that page's title.
 | `foreground-cancel` | Switches to another window while labels show | Labels close |
 | `window-pick` | Window picker: types the label of the harness's own window | That window becomes the foreground window |
 | `switch-picker` | Element hotkey while the window picker's labels show, then types a button's label | The window labels close, the element labels are on the page (not jumpkey's own window), and the button is clicked |
+| `scroll-to-window-pick` | Window hotkey in scroll mode, then types another window's label | Scroll mode ends and that window comes to the front |
+| `switch-to-window-pick` | Window hotkey while the element picker's labels show, then types another window's label | That window comes to the front (jumpkey's hook took the hotkey, so no `WM_HOTKEY` granted the right) |
 | `lone-alt` | On the Win32 check window, taps Alt alone while labels show | The window never enters menu-bar mode |
 | `menu-win32` | Opens a popup menu on the check window, then shows labels and presses Esc | The menu stays open while labels show and after Esc |
 | `scroll-basic` | Scroll mode with the pointer over the page's scroll box, `j` three times, then Esc | The box scrolled, no key or Esc reached the page, and the indicator closed |
@@ -42,7 +44,6 @@ worse, shows up as `CHANGED`:
   where a hotkey closes the pick instead of queueing, so `toggle`,
   `toggle-during-search` and `rapid-x3` pass; and for PR 4a, where
   keys come from the keyboard hook, so `menu-win32` passes: Esc reaches
-  jumpkey even while a Win32 popup menu is open). The overlay still
-  takes focus, so `focus-kept` fails.
-
-Roadmap step 6 PR 4b (no-activate overlay) flips `focus-kept`.
+  jumpkey even while a Win32 popup menu is open; and for PR 4b, where
+  the overlay no longer takes focus, so `focus-kept` passes). Every case
+  is expected to pass.

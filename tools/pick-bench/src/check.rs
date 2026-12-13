@@ -58,10 +58,12 @@ pub const CASES: &[&str] = &[
     "foreground-cancel",
     "window-pick",
     "switch-picker",
+    "switch-to-window-pick",
     "lone-alt",
     "menu-win32",
     "scroll-basic",
     "scroll-to-pick",
+    "scroll-to-window-pick",
 ];
 
 const SHOW_TIMEOUT: Duration = Duration::from_secs(5);
@@ -334,6 +336,8 @@ fn run_case(rig: &mut Rig, case: &str, rep: usize) -> CaseResult {
         "foreground-cancel" => foreground_cancel(rig),
         "window-pick" => window_pick(rig),
         "switch-picker" => switch_picker(rig, rep),
+        "switch-to-window-pick" => switch_to_window_pick(rig),
+        "scroll-to-window-pick" => scroll_to_window_pick(rig),
         "lone-alt" => lone_alt(rig),
         "menu-win32" => menu_win32(rig),
         "scroll-basic" => scroll_basic(rig, rep),
@@ -891,6 +895,43 @@ fn switch_picker(rig: &mut Rig, rep: usize) -> CaseResult {
     Ok(Ok(String::new()))
 }
 
+/// The window hotkey while the element picker's labels show switches to
+/// the window picker, then a window label brings that window to the
+/// front. jumpkey's hook takes that hotkey (no `WM_HOTKEY`) and the
+/// label keys, so this checks Windows still lets it set the foreground.
+fn switch_to_window_pick(rig: &mut Rig) -> CaseResult {
+    ready_page(rig)?;
+    let want = rig.neutral.hwnd();
+    let wr = window::rect(want).context("neutral window rect")?;
+    let Some(overlay) = press_and_show(rig, &rig.element.clone())? else {
+        fail!("no element picker overlay");
+    };
+    // The element picker's labels line.
+    let _ = rig.labels.next(Duration::from_secs(1));
+    pump_sleep(Duration::from_millis(200));
+    if press_and_show(rig, &rig.window.clone())?.is_none() {
+        fail!("no window labels after the switch");
+    }
+    let Some(labels) = rig.labels.next(Duration::from_secs(1)) else {
+        fail!("no labels line for the window picker");
+    };
+    let dist = |r: &[i32; 4]| r.iter().zip(wr).map(|(a, b)| (a - b).abs()).sum::<i32>();
+    let Some((label, r)) = labels.iter().min_by_key(|(_, r)| dist(r)) else {
+        fail!("empty labels line");
+    };
+    if dist(r) > 64 {
+        fail!("no label for the neutral window");
+    }
+    input::type_text(label)?;
+    if !wait_hidden(rig, overlay, HIDE_TIMEOUT) {
+        fail!("overlay still showing");
+    }
+    if !pump_until(Duration::from_secs(1), || window::foreground() == want) {
+        fail!("chosen window didn't get the foreground");
+    }
+    Ok(Ok(String::new()))
+}
+
 /// Turn scroll mode on with the pointer over the fixture's scroll box.
 /// Returns the indicator's window and where the pointer was, or `None`
 /// (pointer put back) when no indicator showed.
@@ -968,6 +1009,45 @@ fn scroll_to_pick(rig: &mut Rig) -> CaseResult {
     };
     if labels.is_empty() {
         fail!("the pick found nothing");
+    }
+    Ok(Ok(String::new()))
+}
+
+/// The window hotkey in scroll mode ends it and starts the window
+/// picker; a window label then brings that window to the front (the
+/// hotkey must reach Windows for jumpkey to be allowed to).
+fn scroll_to_window_pick(rig: &mut Rig) -> CaseResult {
+    ready_page(rig)?;
+    let want = rig.neutral.hwnd();
+    let wr = window::rect(want).context("neutral window rect")?;
+    let Some((indicator, saved)) = enter_scroll(rig)? else {
+        fail!("no scroll indicator");
+    };
+    let _ = rig.labels.next(Duration::from_millis(1)); // nothing stale
+    input::send_chord(&rig.window.clone())?;
+    let labels = rig.labels.next(SHOW_TIMEOUT);
+    let closed = wait_hidden(rig, indicator, HIDE_TIMEOUT);
+    input::move_pointer(saved.0, saved.1)?;
+    if !closed {
+        input::tap_escape()?;
+        fail!("scroll indicator still showing after the window hotkey");
+    }
+    let Some(labels) = labels else {
+        fail!("no window labels after the hotkey");
+    };
+    let dist = |r: &[i32; 4]| r.iter().zip(wr).map(|(a, b)| (a - b).abs()).sum::<i32>();
+    let Some((label, r)) = labels.iter().min_by_key(|(_, r)| dist(r)) else {
+        fail!("empty labels line");
+    };
+    if dist(r) > 64 {
+        input::tap_escape()?;
+        fail!("no label for the neutral window");
+    }
+    // The labels file is written just before the overlay shows.
+    pump_sleep(Duration::from_millis(100));
+    input::type_text(label)?;
+    if !pump_until(Duration::from_secs(1), || window::foreground() == want) {
+        fail!("chosen window didn't get the foreground");
     }
     Ok(Ok(String::new()))
 }

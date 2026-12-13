@@ -280,10 +280,15 @@ pub fn window_hints<'a>(
 /// Bring the given window to the foreground, restoring it first if it was
 /// minimized.
 ///
-/// Note: Windows is restrictive about which process may steal foreground
-/// focus. Because we call this immediately after our overlay was the
-/// foreground window (and the overlay belongs to *our* process), the
-/// SetForegroundWindow call is normally allowed.
+/// Windows only lets a process take the foreground in certain cases;
+/// one is that it received the last input event. The pick overlay never
+/// takes focus, but jumpkey received the pick's hotkey (`WM_HOTKEY`),
+/// and the label keys since then were swallowed by its keyboard hook, so
+/// the call is allowed. The `spike/foreground` branch measured this:
+/// plain `SetForegroundWindow` 100/100 across Win32, Explorer, browser,
+/// UWP and minimized targets at 0, 5 and 30 s after the hotkey, with
+/// the foreground lock on; without the hotkey it failed on Explorer and
+/// Calculator.
 pub fn focus(hwnd: HWND) -> Result<()> {
     unsafe {
         if IsIconic(hwnd).as_bool() {

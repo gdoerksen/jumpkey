@@ -275,6 +275,12 @@ pub struct Shell {
     input: InputThread,
     /// The live pick's input, from its search until its labels close.
     pick_input: Option<PickHook>,
+    /// The live pick's target is elevated (the hooks can't see its
+    /// keys), so its overlay takes focus. Set when its search starts.
+    activate_overlay: bool,
+    /// When the hook saw the pick input being handled (QPC), so
+    /// `key_complete` is the key's time, not when the main loop got it.
+    input_qpc: Option<i64>,
     overlay: PickOverlay,
     /// Trace of each pick from its hotkey to its end.
     traces: HashMap<ReqId, PickTrace>,
@@ -306,6 +312,8 @@ impl Shell {
             uia,
             input,
             pick_input: None,
+            activate_overlay: false,
+            input_qpc: None,
             overlay: PickOverlay::new(),
             traces: HashMap::new(),
             pending_trace: None,
@@ -328,21 +336,20 @@ impl Shell {
                 .as_ref()
                 .map(PickHook::drain)
                 .unwrap_or_default();
-            for e in picked {
+            // Each handled at once, so `key_complete` (on HideLabels) gets
+            // the time of the key that closed the labels.
+            for (qpc, e) in picked {
+                self.input_qpc = Some(qpc);
                 match e {
                     PickEvent::Key { key, modifier } => {
-                        events.push(Event::Input(Input::Key { key, modifier }))
+                        driver.handle(Event::Input(Input::Key { key, modifier }), self)
                     }
-                    PickEvent::Cancel(by) => events.push(Event::Input(Input::Cancel(by))),
+                    PickEvent::Cancel(by) => driver.handle(Event::Input(Input::Cancel(by)), self),
                     PickEvent::Hotkey(h) => {
                         // A hotkey the hook took (RegisterHotKey never saw
-                        // it): what came before it first, as for hotkeys.
-                        for e in events.drain(..) {
-                            driver.handle(e, self);
-                        }
+                        // it): handled like one.
                         let action = match h {
                             Hotkey::PickElement => HotkeyAction::PickElement,
-                            Hotkey::PickWindow => HotkeyAction::PickWindow,
                             Hotkey::Scroll => HotkeyAction::ScrollMode,
                             Hotkey::Settings => HotkeyAction::OpenSettings,
                         };
@@ -350,6 +357,7 @@ impl Shell {
                         driver.handle(Event::Command(cmd), self);
                     }
                 }
+                self.input_qpc = None;
             }
             while let Some(reply) = self.uia.try_recv() {
                 self.note_reply(&reply);
@@ -444,12 +452,13 @@ impl Shell {
             // Closes the pick that's showing: no trace, no context.
             return Command::Pick { kind, search };
         }
-        // The other picker's labels may be up: the machine ends that pick
-        // when this command reaches it, but its overlay holds the focus
-        // now, so the context and layout below would read jumpkey's own
-        // window. Hide it first (the machine's HideLabels is then a
-        // no-op). Not needed once the overlay stops taking focus (PR 4).
-        if self.overlay.is_shown() {
+        // The other picker's labels may be up, on an elevated target's
+        // overlay that took focus: the machine ends that pick when this
+        // command reaches it, but the context and layout below would
+        // read jumpkey's own window. Hide it first (the machine's
+        // HideLabels is then a no-op). A no-activate overlay leaves the
+        // focus where it was.
+        if self.activate_overlay && self.overlay.is_shown() {
             self.overlay.hide();
         }
         let name = match kind {
@@ -529,6 +538,11 @@ impl Shell {
         self.pick_input = None;
         // SAFETY: no preconditions.
         let target = unsafe { ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        self.activate_overlay = crate::windows::elevation::target_is_elevated(target);
+        trace.overlay_activated(self.activate_overlay);
+        if self.activate_overlay {
+            tracing::info!("elevated target: the overlay takes focus for this pick");
+        }
         match self.input.enter_pick(PickConfig {
             chords: chords_of(&self.config),
             // SAFETY: no preconditions.
@@ -868,7 +882,7 @@ impl Ports<Handles> for Shell {
                 if let Some(p) = &self.pick_input {
                     p.set_phase(Phase::Picking);
                 }
-                match self.overlay.show(hints, style) {
+                match self.overlay.show(hints, style, self.activate_overlay) {
                     Ok(()) => None,
                     Err(e) => Some(Event::LabelsFailed {
                         req,
@@ -882,7 +896,14 @@ impl Ports<Handles> for Shell {
             }
             Effect::HideLabels { req } => {
                 let _e = self.traces.get(&req).map(PickTrace::enter);
-                tel_event!("key_complete");
+                // The hook's time for the key (or click, wheel, window
+                // change) that closed the labels; otherwise now (a
+                // hotkey message, an action that failed to show).
+                if let Some(at) = self.input_qpc {
+                    tel_event!(at: at, "key_complete");
+                } else {
+                    tel_event!("key_complete");
+                }
                 self.overlay.hide();
                 // The pick's keys are done (acting, or over).
                 self.pick_input = None;

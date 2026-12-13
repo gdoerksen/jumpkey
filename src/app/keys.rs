@@ -39,13 +39,13 @@ pub enum Phase {
     Picking,
 }
 
-/// One of jumpkey's hotkeys, pressed while a pick runs.
+/// One of jumpkey's hotkeys, pressed while a pick runs. The window
+/// picker's isn't one: it passes through to `RegisterHotKey` (see
+/// `PickFilter::on_press`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hotkey {
     /// The element picker.
     PickElement,
-    /// The window picker.
-    PickWindow,
     /// Scroll mode.
     Scroll,
     /// Settings.
@@ -204,9 +204,17 @@ impl PickFilter {
     }
 
     fn on_press(&mut self, ev: KeyEvent, phase: Phase) -> (Verdict, Option<Emit>) {
+        if self.chords.pick_window.is_some_and(|c| c.matches(&ev)) {
+            // Passed on to RegisterHotKey: the window picker brings a
+            // window to the front, which Windows allows only to the
+            // process that got the last input, and a hotkey message
+            // counts while a key the hook swallowed doesn't (found with
+            // `switch-to-window-pick`). Passing it could close an open
+            // menu, but the user is leaving it to pick a window anyway.
+            return (Verdict::Pass, None);
+        }
         for (chord, hotkey) in [
             (self.chords.pick_element, Hotkey::PickElement),
-            (self.chords.pick_window, Hotkey::PickWindow),
             (self.chords.scroll, Hotkey::Scroll),
             (self.chords.open_settings, Hotkey::Settings),
         ] {
@@ -385,13 +393,24 @@ mod tests {
     fn every_hotkey_is_recognised() {
         for (key, hk) in [
             (NamedKey::F(9), Hotkey::Scroll),
-            (NamedKey::F(11), Hotkey::PickWindow),
             (NamedKey::F(12), Hotkey::Settings),
         ] {
             let mut r = Rig::after_hotkey();
             r.phase = Phase::Picking;
             r.release(Key::Named(NamedKey::F(10)));
             assert_eq!(r.press(Key::Named(key)), (SWALLOW, Some(Emit::Hotkey(hk))));
+        }
+    }
+
+    #[test]
+    fn the_window_hotkey_passes_through_to_windows() {
+        for phase in [Phase::Searching, Phase::Picking] {
+            let mut r = Rig::after_hotkey();
+            r.phase = phase;
+            r.release(Key::Named(NamedKey::F(10)));
+            assert_eq!(r.press(Key::Named(NamedKey::F(11))), (PASS, None));
+            assert_eq!(r.release(Key::Named(NamedKey::F(11))), (PASS, None));
+            assert!(!r.f.holding());
         }
     }
 

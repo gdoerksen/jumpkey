@@ -51,7 +51,7 @@ pub const TARGET: &str = "jumpkey::telemetry";
 ///
 /// 2: the search and the action run on a worker thread; the root's
 /// `cpu_cycles` count the main thread only.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 /// Config facts written once per session in the `session` record.
 #[derive(Debug, Clone, Default)]
@@ -123,6 +123,8 @@ mod off {
         pub fn search_timing(&self, _queue_us: u64, _reply_us: u64) {}
         /// No-op without the `telemetry` feature.
         pub fn hook_installed(&self, _micros: u64) {}
+        /// No-op without the `telemetry` feature.
+        pub fn overlay_activated(&self, _yes: bool) {}
         /// Record how the pick ended.
         #[inline(always)]
         pub fn finish(self, _summary: &PickSummary) {}
@@ -206,12 +208,16 @@ macro_rules! tel_current {
     };
 }
 
-/// Record a milestone on the current trace: `tel_event!("shown")`.
+/// Record a milestone on the current trace: `tel_event!("shown")`, or
+/// at an earlier QPC time: `tel_event!(at: qpc, "key_complete")`.
 #[cfg(all(feature = "telemetry", windows))]
 #[macro_export]
 macro_rules! tel_event {
     ($name:literal) => {
         ::tracing::info!(target: "jumpkey::telemetry", milestone = $name)
+    };
+    (at: $qpc:expr, $name:literal) => {
+        ::tracing::info!(target: "jumpkey::telemetry", milestone = $name, at_qpc = $qpc)
     };
 }
 
@@ -220,6 +226,9 @@ macro_rules! tel_event {
 #[macro_export]
 macro_rules! tel_event {
     ($name:literal) => {};
+    (at: $qpc:expr, $name:literal) => {{
+        let _ = $qpc;
+    }};
 }
 
 /// Record a field declared (as `tracing::field::Empty`) when the span
@@ -337,6 +346,7 @@ mod schema_tests {
         pick::note_message(WM_HOTKEY, unsafe { GetTickCount() });
         let p = PickTrace::begin(kind, &"ActiveWindow");
         p.hook_installed(310);
+        p.overlay_activated(false);
         let element = kind == "element";
         {
             let _e = p.enter();

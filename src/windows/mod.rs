@@ -11,6 +11,7 @@
 #[cfg(feature = "telemetry")]
 pub(crate) mod bench_labels;
 pub mod config_watcher;
+pub mod elevation;
 pub mod hotkey;
 pub mod input;
 pub mod ipc;

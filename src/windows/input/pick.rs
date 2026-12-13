@@ -80,7 +80,7 @@ pub struct PickHook {
     pub(super) link: Link,
     pub(super) mode: u64,
     pub(super) phase: Arc<AtomicU8>,
-    pub(super) events: Receiver<PickEvent>,
+    pub(super) events: Receiver<(i64, PickEvent)>,
     pub(super) posted: Arc<AtomicU64>,
     pub(super) taken: Arc<AtomicU64>,
     pub(super) install_us: u64,
@@ -93,9 +93,10 @@ impl PickHook {
         self.phase.store(phase_code(phase), Ordering::Release);
     }
 
-    /// Events posted since the last call, in order. Also tells the
-    /// watchdog the main thread is alive.
-    pub fn drain(&self) -> Vec<PickEvent> {
+    /// Events posted since the last call, in order, each with the QPC
+    /// time the hook saw it. Also tells the watchdog the main thread is
+    /// alive.
+    pub fn drain(&self) -> Vec<(i64, PickEvent)> {
         let posted = self.posted.load(Ordering::Acquire);
         let events = self.events.try_iter().collect();
         self.taken.store(posted, Ordering::Release);
@@ -125,7 +126,7 @@ fn phase_code(p: Phase) -> u8 {
 /// What the input thread needs to build a [`PickState`].
 pub(super) struct Setup {
     pub(super) chords: Chords,
-    pub(super) out: Sender<PickEvent>,
+    pub(super) out: Sender<(i64, PickEvent)>,
     pub(super) main_tid: u32,
     pub(super) wake: u32,
     pub(super) foreground: isize,
@@ -190,7 +191,7 @@ impl Setup {
 pub(super) struct PickState {
     filter: PickFilter,
     tracker: KeyTracker,
-    out: Sender<PickEvent>,
+    out: Sender<(i64, PickEvent)>,
     main_tid: u32,
     wake: u32,
     foreground: isize,
@@ -215,7 +216,7 @@ impl PickState {
     }
 
     fn post(&mut self, e: PickEvent) {
-        if self.ended || self.out.send(e).is_err() {
+        if self.ended || self.out.send((now_qpc(), e)).is_err() {
             return;
         }
         if self.taken.load(Ordering::Acquire) == self.sent {
@@ -315,6 +316,16 @@ impl PickState {
     pub(super) fn on_lock(&mut self) {
         self.post(PickEvent::Cancel(CancelBy::Lock));
     }
+}
+
+/// QPC ticks now (the same clock as telemetry's milestones).
+fn now_qpc() -> i64 {
+    let mut v = 0i64;
+    // SAFETY: a valid out-pointer; QPC can't fail on XP and later.
+    unsafe {
+        let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut v);
+    }
+    v
 }
 
 /// Whether `key` is down right now (`GetAsyncKeyState`). Modifiers
