@@ -1,25 +1,20 @@
 //! Win32-native hint overlay.
 //!
-//! [`pick_hint`] creates a transparent, always-on-top, layered popup window
-//! that covers the virtual desktop, draws a styled label per hint, and runs
-//! its own message loop until the user types a complete label or presses
-//! `Esc` (or focus is stolen).
+//! [`PickOverlay`] draws a styled label per hint in transparent,
+//! always-on-top, layered popup windows that never take focus: one per
+//! monitor that has labels (roadmap step 7a), each sized to its monitor,
+//! with labels scaled for that monitor's display scaling.
 //!
-//! The function is generic over what the hints represent: callers supply a
-//! `Vec<Hint>` (each with a screen-space rect, a label, and optional
-//! "extra" disambiguation text) plus a [`HintStyle`] preset, and get back
-//! the *index* of the chosen hint. The caller maps that index back to
-//! whatever it cares about — an [`crate::ElementId`] for the element
-//! picker, an HWND for the window picker, etc. This keeps the rendering
-//! primitive completely free of knowledge about the domain it's pointing
-//! at.
+//! Callers supply a `Vec<Hint>` (each with a screen-space rect, a label,
+//! and optional "extra" disambiguation text) plus a [`HintStyle`] preset.
+//! The overlay knows nothing about what the hints point at; the pick
+//! machine matches the typed keys and maps a label back to its element
+//! or window.
 //!
-//! Layout pass: the renderer sizes each badge up-front from the measured
-//! advance of the (monospaced) label font, with no measure-then-place
-//! dance, and runs a small collision-resolution pass that stacks
-//! colliding hints vertically. This is what keeps two maximized windows
-//! on the same monitor (e.g. Edge + Steam) from drawing their badges on
-//! top of each other.
+//! Where each badge goes is decided in the core
+//! ([`crate::app::layout`]): hints are grouped by monitor, and badges
+//! dodge each other and stay on their monitor. This module measures the
+//! label font, draws the result, and hands it to Windows.
 //!
 //! Transparency is implemented with the modern, fast path:
 //! `UpdateLayeredWindow(ULW_ALPHA)` driven by a pre-composed 32-bit ARGB
@@ -28,9 +23,8 @@
 //! that DWM blends directly. Opacity is baked into those pixels: badge
 //! fills, borders and leaders are translucent, while label glyphs
 //! (rasterised once per pick by [`super::label_text`]) stay opaque.
-//! The HWND, off-screen DIB, and memory DC are all created once on the
-//! first hotkey press and reused for the life of the process —
-//! subsequent picks just re-render and re-show.
+//! A monitor's window, DIB and memory DC are created the first time a
+//! pick puts labels on it and reused for the life of the process.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -43,21 +37,19 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetMonitorInfoW, MonitorFromRect, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+    MONITORINFO,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClassInfoExW, GetSystemMetrics, LoadCursorW,
-    RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_MOUSEACTIVATE, WM_PAINT,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetClassInfoExW, LoadCursorW, RegisterClassExW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
+    HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::label_text::{Coverage, Font, LabelText, Role, TextItem};
@@ -69,8 +61,8 @@ const WINDOW_TITLE: PCWSTR = w!("Jumpkey Overlay");
 pub use crate::app::hints::{Hint, PickModifier};
 pub use crate::app::layout::BadgeShape;
 use crate::app::layout::{
-    arrowhead_polygon, lay_out_on_monitors, leader_endpoints, CalloutGeom, LaidHint, LayoutStyle,
-    Monitor, MonitorId, Point, Rect, Tail, TailDir, TextMetrics,
+    arrowhead_polygon, assign, lay_out_on_monitors, leader_endpoints, retype, CalloutGeom,
+    LaidHint, LayoutStyle, Monitor, MonitorId, Point, Rect, Retype, Tail, TailDir, TextMetrics,
 };
 
 /// Visual presets for the overlay. The element and window pickers use
@@ -104,7 +96,7 @@ pub struct HintStyle {
     /// Draw a thin connector line + arrowhead from each badge to the
     /// element it represents. Helps disambiguate badges that are placed
     /// near (but not on) their target — e.g. when collision resolution
-    /// pushed the badge into [`BadgePosition::OutsideTop`] above the
+    /// pushed the badge into `OutsideTop` above the
     /// element. We always render the arrow when the geometry is long
     /// enough to be readable; degenerate cases (badge fully overlapping
     /// the element) skip it automatically.
@@ -113,12 +105,6 @@ pub struct HintStyle {
     /// `badge_bg` so the leader can stay legible on backgrounds that
     /// would otherwise wash out a translucent badge.
     pub leader_color: COLORREF,
-    /// When `true`, `run_pick` scales `font_height` and padding by the
-    /// target monitor's DPI factor. Set automatically when the user has
-    /// not specified an explicit `font_size` in config (i.e. font_size=0).
-    /// When `false`, the `font_height` is used as-is (user chose a
-    /// concrete size).
-    pub auto_scale_dpi: bool,
 }
 
 impl HintStyle {
@@ -162,7 +148,6 @@ impl HintStyle {
             // Same dark grey as the badge border — visually subordinate to
             // the badge itself but contrasts well against typical app UIs.
             leader_color: COLORREF(0x00202020),
-            auto_scale_dpi: true,
         }
     }
 
@@ -188,7 +173,6 @@ impl HintStyle {
             // is just visual noise here — turn it off by default.
             show_leader: false,
             leader_color: COLORREF(0x00101010),
-            auto_scale_dpi: true,
         }
     }
 
@@ -213,9 +197,9 @@ impl HintStyle {
         if let Some(show) = c.show_leader {
             style.show_leader = show;
         }
+        // The size at 100 %: scaled for each monitor like the preset.
         if c.font_size > 0 {
             style.layout.font_height = c.font_size as i32;
-            style.auto_scale_dpi = false;
         }
         apply_shape_override(&mut style.layout.shape, &c.shape);
         style
@@ -232,9 +216,9 @@ impl HintStyle {
         if let Some(show) = c.show_leader {
             style.show_leader = show;
         }
+        // The size at 100 %: scaled for each monitor like the preset.
         if c.font_size > 0 {
             style.layout.font_height = c.font_size as i32;
-            style.auto_scale_dpi = false;
         }
         apply_shape_override(&mut style.layout.shape, &c.shape);
         style
@@ -694,46 +678,26 @@ pub fn monitors() -> Vec<Monitor> {
     out
 }
 
-/// DPI scale factor for the monitor containing `bounds`. Returns 1.0 at
-/// standard 96 DPI, 1.5 at 144 DPI (150%), 2.0 at 192 DPI (200%), etc.
-/// Falls back to 1.0 when the query fails (rare virtual-display edge case).
-unsafe fn dpi_scale_for_bounds(bounds: &Bounds) -> f32 {
-    let rect = RECT {
-        left: bounds.x,
-        top: bounds.y,
-        right: bounds.x + bounds.width,
-        bottom: bounds.y + bounds.height,
-    };
-    let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-    let mut dpi_x: u32 = 96;
-    let mut dpi_y: u32 = 96;
-    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-    dpi_x as f32 / 96.0
-}
-
-/// DPI scale factor for the primary monitor (the one at 0,0). Used by
-/// the Settings UI to suggest a DPI-aware badge font size before any
-/// hints have been placed.
+/// Scaling of the primary monitor (1.0 = 96 DPI).
 pub fn primary_monitor_dpi_scale() -> f32 {
-    let origin = Bounds {
-        x: 0,
-        y: 0,
-        width: 1,
-        height: 1,
-    };
-    unsafe { dpi_scale_for_bounds(&origin) }
+    let monitors = monitors();
+    monitors
+        .iter()
+        .find(|m| m.bounds.x == 0 && m.bounds.y == 0)
+        .or(monitors.first())
+        .map_or(1.0, |m| m.scale)
 }
 
-/// Suggested element badge font size for the primary monitor's DPI.
-pub fn suggested_element_font_size() -> i32 {
-    let base = HintStyle::elements().layout.font_height;
-    (base as f32 * primary_monitor_dpi_scale()).round() as i32
+/// The element badge size Settings shows for "Auto": the preset's size
+/// at 100 %, which each monitor scales.
+pub fn default_element_font_size() -> i32 {
+    HintStyle::elements().layout.font_height
 }
 
-/// Suggested window badge font size for the primary monitor's DPI.
-pub fn suggested_window_font_size() -> i32 {
-    let base = HintStyle::windows().layout.font_height;
-    (base as f32 * primary_monitor_dpi_scale()).round() as i32
+/// The window badge size Settings shows for "Auto" (see
+/// [`default_element_font_size`]).
+pub fn default_window_font_size() -> i32 {
+    HintStyle::windows().layout.font_height
 }
 
 /// Font for a style's matchable labels.
@@ -800,15 +764,6 @@ unsafe fn ensure_class_registered(hinstance: HINSTANCE) -> Result<()> {
     Ok(())
 }
 
-unsafe fn virtual_screen_rect() -> (i32, i32, i32, i32) {
-    (
-        GetSystemMetrics(SM_XVIRTUALSCREEN),
-        GetSystemMetrics(SM_YVIRTUALSCREEN),
-        GetSystemMetrics(SM_CXVIRTUALSCREEN),
-        GetSystemMetrics(SM_CYVIRTUALSCREEN),
-    )
-}
-
 /// One pick's labels on screen, driven by the main loop: [`show`],
 /// [`set_typed`] as the user types, [`hide`]. The overlay never takes
 /// focus or the mouse: the app underneath keeps both (menus stay open,
@@ -818,17 +773,34 @@ unsafe fn virtual_screen_rect() -> (i32, i32, i32, i32) {
 /// the hooks can't see into (an elevated window): `show(.., activate:
 /// true)` then takes focus, so the keys come to jumpkey instead.
 ///
-/// The HWND, off-screen DIB and memory DC are created on the first
-/// [`show`] and reused, so only the first pick pays the window
-/// creation cost (~20-40 ms on Windows 11).
+/// One layered window per monitor that has labels (roadmap step 7a,
+/// #12, #32), each with a DIB the size of its monitor, and labels sized
+/// for that monitor's scaling. A monitor's window is created the first
+/// time a pick puts labels on it and kept for later picks (rebuilt if
+/// the monitor moved or changed size); monitors without labels are left
+/// alone.
 ///
 /// [`show`]: PickOverlay::show
 /// [`set_typed`]: PickOverlay::set_typed
 /// [`hide`]: PickOverlay::hide
 #[derive(Default)]
 pub struct PickOverlay {
-    surface: Option<PersistentOverlay>,
-    state: Option<OverlayState>,
+    /// One window per monitor a pick has put labels on.
+    surfaces: HashMap<MonitorId, MonitorSurface>,
+    /// The labels showing, one entry per monitor that has some.
+    shown: Vec<ShownMonitor>,
+    /// Label rasteriser and font cache, shared by every monitor and kept
+    /// across picks so fonts are set up once per size.
+    text: Option<LabelText>,
+}
+
+/// One monitor's labels while a pick shows them.
+struct ShownMonitor {
+    monitor: MonitorId,
+    state: OverlayState,
+    /// Whether its window is showing: hidden while no label on it
+    /// matches what's typed.
+    visible: bool,
 }
 
 impl PickOverlay {
@@ -839,54 +811,109 @@ impl PickOverlay {
 
     /// Whether labels show.
     pub fn is_shown(&self) -> bool {
-        self.state.is_some()
+        !self.shown.is_empty()
     }
 
     /// Draw `hints` and show them without taking focus, or taking it
     /// when `activate` (see the type's docs). Replaces labels that
-    /// already show.
+    /// already show. `style` is the size at 100 %; each monitor's labels
+    /// are scaled for that monitor.
     pub fn show(&mut self, hints: Vec<Hint>, style: HintStyle, activate: bool) -> Result<()> {
+        let shown = self.show_on_monitors(hints, style, activate);
+        if shown.is_err() {
+            // Nothing half-shown: a monitor's window may have failed after
+            // others were laid out.
+            self.hide();
+        }
+        shown
+    }
+
+    fn show_on_monitors(
+        &mut self,
+        hints: Vec<Hint>,
+        style: HintStyle,
+        activate: bool,
+    ) -> Result<()> {
         self.hide();
         if hints.is_empty() {
             return Ok(());
         }
         #[cfg(feature = "telemetry")]
         super::bench_labels::record(hints.iter().map(|h| (h.label.as_str(), &h.bounds)));
-        if self.surface.is_none() {
-            let _s = crate::tel_span!("overlay_create").entered();
-            self.surface = Some(unsafe { PersistentOverlay::new()? });
+        let monitors = monitors();
+        if monitors.is_empty() {
+            return Err(anyhow!("no monitors to show labels on"));
         }
-        let surface = self.surface.as_mut().expect("just created");
-        let state = unsafe { surface.prepare(hints, style)? };
-        // Pixels this pick's overlay clears and hands to Windows on every
-        // frame (#12).
-        crate::tel_record_current!("overlay_px", surface.width as u64 * surface.height as u64);
-        let state = self.state.insert(state);
+        // A monitor that went away keeps no window.
+        self.surfaces
+            .retain(|id, _| monitors.iter().any(|m| m.id == *id));
+        let text = self.text.get_or_insert_with(LabelText::new);
+        {
+            let _s = crate::tel_span!("overlay_state", n = hints.len() as u64).entered();
+            for (id, indices) in assign(&hints, &monitors) {
+                let monitor = *monitors.iter().find(|m| m.id == id).expect("assigned");
+                let stale = self
+                    .surfaces
+                    .get(&id)
+                    .is_some_and(|s| s.bounds != monitor.bounds);
+                if stale {
+                    self.surfaces.remove(&id);
+                }
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.surfaces.entry(id) {
+                    let _s = crate::tel_span!("overlay_create").entered();
+                    slot.insert(unsafe { MonitorSurface::new(monitor.bounds)? });
+                }
+                let group: Vec<Hint> = indices.iter().map(|&i| hints[i].clone()).collect();
+                let scaled = style.scaled_for_dpi(monitor.scale);
+                let b = monitor.bounds;
+                let state = unsafe { OverlayState::new(group, scaled, b.x, b.y, &[monitor], text) };
+                self.shown.push(ShownMonitor {
+                    monitor: id,
+                    state,
+                    visible: true,
+                });
+            }
+        }
+        // Pixels this pick's windows clear and hand to Windows on every
+        // full frame (#12): only the monitors with labels.
+        crate::tel_record_current!(
+            "overlay_px",
+            self.shown
+                .iter()
+                .map(|s| {
+                    let b = self.surfaces[&s.monitor].bounds;
+                    b.width as u64 * b.height as u64
+                })
+                .sum::<u64>()
+        );
         unsafe {
             {
-                let _s = crate::tel_span!("render").entered();
-                surface.render(state);
+                let _s = crate::tel_span!("render", monitors = self.shown.len() as u64).entered();
+                for shown in &self.shown {
+                    self.surfaces[&shown.monitor].render(&shown.state);
+                }
             }
             // Pixels handed to DWM (UpdateLayeredWindow) but not yet shown.
             crate::tel_event!("first_ulw");
             {
-                let _s = crate::tel_span!("show", activated = activate).entered();
-                let _ = ShowWindow(surface.hwnd, SW_SHOWNOACTIVATE);
-                // Above any topmost window that came up since the last
-                // pick, still without activating.
-                let _ = SetWindowPos(
-                    surface.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                let _s = crate::tel_span!(
+                    "show",
+                    activated = activate,
+                    monitors = self.shown.len() as u64
+                )
+                .entered();
+                for shown in &self.shown {
+                    self.surfaces[&shown.monitor].show();
+                }
                 if activate {
-                    // Allowed: jumpkey just received the hotkey.
-                    let _ = SetForegroundWindow(surface.hwnd);
-                    let _ = SetFocus(surface.hwnd);
+                    // Any of jumpkey's windows will do: the keys then reach
+                    // the hook. The monitor with the most labels.
+                    if let Some(shown) = self.shown.iter().max_by_key(|s| s.state.laid.len()) {
+                        let hwnd = self.surfaces[&shown.monitor].hwnd;
+                        // Allowed: jumpkey just received the hotkey.
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = SetFocus(hwnd);
+                    }
                 }
             }
             crate::tel_event!("shown");
@@ -894,26 +921,59 @@ impl PickOverlay {
         Ok(())
     }
 
-    /// Hide the labels that don't start with `typed`.
+    /// Hide the labels that don't start with `typed`. Only monitors
+    /// whose visible labels change are redrawn, and a monitor with no
+    /// matching label is hidden rather than redrawn.
+    // `redrawn` is only recorded with telemetry.
+    #[cfg_attr(
+        not(feature = "telemetry"),
+        allow(unused_variables, unused_assignments)
+    )]
     pub fn set_typed(&mut self, typed: &str) {
-        let (Some(surface), Some(state)) = (self.surface.as_mut(), self.state.as_mut()) else {
+        if self.shown.iter().all(|s| s.state.typed == typed) {
             return;
-        };
-        if state.typed != typed {
-            state.typed = typed.to_owned();
-            let _s = crate::tel_span!("retype").entered();
-            unsafe { surface.render(state) };
         }
+        let span = crate::tel_span!("retype", monitors_redrawn = tracing::field::Empty).entered();
+        let mut redrawn = 0u64;
+        for shown in &mut self.shown {
+            let state = &mut shown.state;
+            if state.typed == typed {
+                continue;
+            }
+            let need = retype(
+                state.laid.iter().map(|h| h.label.as_str()),
+                &state.typed,
+                typed,
+            );
+            state.typed = typed.to_owned();
+            let surface = &self.surfaces[&shown.monitor];
+            match need {
+                Retype::Hide => {
+                    if shown.visible {
+                        unsafe { surface.hide() };
+                        shown.visible = false;
+                    }
+                }
+                // A hidden window (nothing matched) shows again redrawn.
+                Retype::Keep if shown.visible => {}
+                Retype::Keep | Retype::Redraw => {
+                    unsafe { surface.render(&shown.state) };
+                    redrawn += 1;
+                    if !shown.visible {
+                        unsafe { surface.show() };
+                        shown.visible = true;
+                    }
+                }
+            }
+        }
+        crate::tel_record!(span, "monitors_redrawn", redrawn);
     }
 
     /// Hide the labels (no-op when hidden).
     pub fn hide(&mut self) {
-        if self.state.take().is_none() {
-            return;
-        }
-        if let Some(surface) = &self.surface {
-            unsafe {
-                let _ = ShowWindow(surface.hwnd, SW_HIDE);
+        for shown in self.shown.drain(..) {
+            if let Some(surface) = self.surfaces.get(&shown.monitor) {
+                unsafe { surface.hide() };
             }
         }
     }
@@ -925,33 +985,23 @@ impl Drop for PickOverlay {
     }
 }
 
-/// Persistent rendering resources for the overlay: the layered HWND
-/// covering the virtual desktop, an off-screen ARGB DIB sized to that
-/// desktop, and a memory DC bound to the DIB. Recreated lazily on a
-/// virtual-desktop size change (monitor connect/disconnect).
-struct PersistentOverlay {
+/// One monitor's overlay window: a layered HWND covering the monitor, an
+/// off-screen ARGB DIB the monitor's size, and a memory DC bound to it.
+struct MonitorSurface {
     hwnd: HWND,
     mem_dc: HDC,
     dib: HBITMAP,
     bits: *mut u8,
-    width: i32,
-    height: i32,
-    origin_x: i32,
-    origin_y: i32,
-    /// Label rasteriser and font cache, kept across picks so fonts are
-    /// set up once per size rather than on every hotkey press.
-    text: LabelText,
+    /// The monitor it covers, in screen coordinates.
+    bounds: Bounds,
 }
 
-impl PersistentOverlay {
-    unsafe fn new() -> Result<Self> {
+impl MonitorSurface {
+    unsafe fn new(bounds: Bounds) -> Result<Self> {
         // DPI awareness is the process's, set at startup
         // (`crate::windows::ensure_dpi_awareness`).
         let hinstance: HINSTANCE = GetModuleHandleW(PCWSTR::null())?.into();
         ensure_class_registered(hinstance)?;
-
-        let (vx, vy, vw, vh) = virtual_screen_rect();
-
         let hwnd = CreateWindowExW(
             // NOACTIVATE: showing or clicking never takes focus from the
             // user's app. TRANSPARENT: clicks reach the app underneath
@@ -960,113 +1010,64 @@ impl PersistentOverlay {
             CLASS_NAME,
             WINDOW_TITLE,
             WS_POPUP,
-            vx,
-            vy,
-            vw,
-            vh,
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
             None,
             None,
             hinstance,
             None,
         )
         .context("CreateWindowExW failed")?;
-
-        let (mem_dc, dib, bits) =
-            create_dib_surface(vw, vh).context("failed to allocate overlay DIB surface")?;
-
-        let _ = hinstance;
+        let (mem_dc, dib, bits) = match create_dib_surface(bounds.width, bounds.height) {
+            Ok(dib) => dib,
+            Err(e) => {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                return Err(e.context("failed to allocate overlay DIB surface"));
+            }
+        };
         Ok(Self {
             hwnd,
             mem_dc,
             dib,
             bits,
-            width: vw,
-            height: vh,
-            origin_x: vx,
-            origin_y: vy,
-            text: LabelText::new(),
+            bounds,
         })
     }
 
-    /// Reallocate DIB + reposition HWND if the virtual desktop changed
-    /// (e.g. monitor hot-plug). Idempotent when nothing has moved.
-    unsafe fn ensure_geometry(&mut self) -> Result<()> {
-        let (vx, vy, vw, vh) = virtual_screen_rect();
-        if vx == self.origin_x && vy == self.origin_y && vw == self.width && vh == self.height {
-            return Ok(());
-        }
+    /// Draw `state` and hand it to DWM.
+    unsafe fn render(&self, state: &OverlayState) {
+        state.render_to_dib(
+            self.hwnd,
+            self.mem_dc,
+            self.bits,
+            self.bounds.width,
+            self.bounds.height,
+        );
+    }
+
+    /// Show without activating, above any topmost window that came up
+    /// since the last pick.
+    unsafe fn show(&self) {
+        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             self.hwnd,
-            None,
-            vx,
-            vy,
-            vw,
-            vh,
-            SWP_NOZORDER | SWP_NOACTIVATE,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        if vw != self.width || vh != self.height {
-            // Tear down the old DIB before allocating the new one so we
-            // don't double the peak memory footprint on reconnects.
-            let _ = DeleteDC(self.mem_dc);
-            let _ = DeleteObject(HGDIOBJ(self.dib.0));
-            let (mem_dc, dib, bits) =
-                create_dib_surface(vw, vh).context("failed to reallocate overlay DIB surface")?;
-            self.mem_dc = mem_dc;
-            self.dib = dib;
-            self.bits = bits;
-            self.width = vw;
-            self.height = vh;
-        }
-        self.origin_x = vx;
-        self.origin_y = vy;
-        Ok(())
     }
 
-    /// Lay out `hints` for the current desktop, scaled for the DPI of
-    /// the monitor the first hint is on.
-    unsafe fn prepare(&mut self, hints: Vec<Hint>, style: HintStyle) -> Result<OverlayState> {
-        self.ensure_geometry()?;
-        tracing::debug!(
-            vx = self.origin_x,
-            vy = self.origin_y,
-            vw = self.width,
-            vh = self.height,
-            hint_count = hints.len(),
-            "overlay virtual desktop rect"
-        );
-        let mut style = style;
-        if style.auto_scale_dpi {
-            if let Some(first) = hints.first() {
-                let scale = dpi_scale_for_bounds(&first.bounds);
-                style = style.scaled_for_dpi(scale);
-                if scale > 1.0 {
-                    tracing::debug!(
-                        scale,
-                        font_height = style.layout.font_height,
-                        "DPI-scaled overlay"
-                    );
-                }
-            }
-        }
-        let monitors = monitors();
-        let _s = crate::tel_span!("overlay_state", n = hints.len() as u64).entered();
-        Ok(OverlayState::new(
-            hints,
-            style,
-            self.origin_x,
-            self.origin_y,
-            &monitors,
-            &mut self.text,
-        ))
-    }
-
-    /// Draw `state` and hand it to DWM.
-    unsafe fn render(&mut self, state: &OverlayState) {
-        state.render_to_dib(self.hwnd, self.mem_dc, self.bits, self.width, self.height);
+    unsafe fn hide(&self) {
+        let _ = ShowWindow(self.hwnd, SW_HIDE);
     }
 }
 
-impl Drop for PersistentOverlay {
+impl Drop for MonitorSurface {
     fn drop(&mut self) {
         unsafe {
             let _ = DeleteDC(self.mem_dc);
@@ -1631,7 +1632,7 @@ unsafe fn blit_sprite(bits: *mut u8, dib_w: i32, dib_h: i32, sprite: &Sprite, x0
 pub mod bench {
     use super::*;
     use std::cell::RefCell;
-    use windows::Win32::UI::WindowsAndMessaging::{SM_CXSCREEN, SM_CYSCREEN};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
     /// Make the process per-monitor DPI aware, as the real overlay is.
     /// Must run before any DPI or geometry query, or the first queries
@@ -1733,11 +1734,23 @@ pub mod bench {
     }
 
     /// Size of the virtual desktop (every monitor's bounding box), the
-    /// size of today's single overlay window.
+    /// size of the single overlay window before per-monitor windows.
     pub fn virtual_size() -> (i32, i32) {
         ensure_dpi_aware();
-        let (_, _, w, h) = unsafe { virtual_screen_rect() };
-        (w, h)
+        let monitors = monitors();
+        let left = monitors.iter().map(|m| m.bounds.x).min().unwrap_or(0);
+        let top = monitors.iter().map(|m| m.bounds.y).min().unwrap_or(0);
+        let right = monitors
+            .iter()
+            .map(|m| m.bounds.x + m.bounds.width)
+            .max()
+            .unwrap_or(0);
+        let bottom = monitors
+            .iter()
+            .map(|m| m.bounds.y + m.bounds.height)
+            .max()
+            .unwrap_or(0);
+        (right - left, bottom - top)
     }
 
     /// A hidden overlay-style layered window to hand frames to, as the
