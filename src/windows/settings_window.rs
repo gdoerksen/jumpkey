@@ -906,7 +906,11 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
     add_tip(tooltip, hwnd, window_opacity, tips::WINDOW_OPACITY);
     y += ROW_H;
 
-    let el_fs = if initial.colors.element.font_size > 0 {
+    let element_auto = overlay::font_size_is_auto(
+        initial.colors.element.font_size,
+        overlay::default_element_font_size(),
+    );
+    let el_fs = if !element_auto {
         initial.colors.element.font_size as i32
     } else {
         overlay::default_element_font_size()
@@ -929,7 +933,7 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
         hwnd,
         hinstance,
         "Auto",
-        initial.colors.element.font_size == 0,
+        element_auto,
         ID_ELEMENT_FONT_AUTO,
         RIGHT_FIELD_X + FONT_SPINNER_W + 12,
         y,
@@ -939,7 +943,11 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
     apply_font_auto(hwnd, ID_ELEMENT_FONT_AUTO);
     y += ROW_H;
 
-    let win_fs = if initial.colors.window.font_size > 0 {
+    let window_auto = overlay::font_size_is_auto(
+        initial.colors.window.font_size,
+        overlay::default_window_font_size(),
+    );
+    let win_fs = if !window_auto {
         initial.colors.window.font_size as i32
     } else {
         overlay::default_window_font_size()
@@ -962,7 +970,7 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
         hwnd,
         hinstance,
         "Auto",
-        initial.colors.window.font_size == 0,
+        window_auto,
         ID_WINDOW_FONT_AUTO,
         RIGHT_FIELD_X + FONT_SPINNER_W + 12,
         y,

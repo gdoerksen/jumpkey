@@ -197,10 +197,11 @@ impl HintStyle {
         if let Some(show) = c.show_leader {
             style.show_leader = show;
         }
-        // The size at 100 %: scaled for each monitor like the preset.
-        if c.font_size > 0 {
-            style.layout.font_height = c.font_size as i32;
-        }
+        style.layout.font_height = configured_font_height(
+            c.font_size,
+            style.layout.font_height,
+            primary_monitor_dpi_scale(),
+        );
         apply_shape_override(&mut style.layout.shape, &c.shape);
         style
     }
@@ -216,10 +217,11 @@ impl HintStyle {
         if let Some(show) = c.show_leader {
             style.show_leader = show;
         }
-        // The size at 100 %: scaled for each monitor like the preset.
-        if c.font_size > 0 {
-            style.layout.font_height = c.font_size as i32;
-        }
+        style.layout.font_height = configured_font_height(
+            c.font_size,
+            style.layout.font_height,
+            primary_monitor_dpi_scale(),
+        );
         apply_shape_override(&mut style.layout.shape, &c.shape);
         style
     }
@@ -678,6 +680,37 @@ pub fn monitors() -> Vec<Monitor> {
     out
 }
 
+/// The label height at 100 % that a config `font_size` means, for a
+/// style whose preset height is `preset`.
+///
+/// `0` is the preset. Any other size is the size at 100 %, scaled per
+/// monitor like the preset, with one exception: Settings before 0.6
+/// saved the size it suggested for the primary monitor (the preset
+/// times that monitor's scaling) on every save, so that exact value
+/// still means the preset rather than being scaled a second time.
+pub fn configured_font_height(font_size: u8, preset: i32, primary_scale: f32) -> i32 {
+    if font_size == 0 || font_size_pinned_by_old_settings(font_size, preset, primary_scale) {
+        preset
+    } else {
+        font_size as i32
+    }
+}
+
+/// Is `font_size` the size older Settings saved for the primary
+/// monitor's scaling, rather than one the user chose (see
+/// [`configured_font_height`])? Only on a scaled primary: at 100 % the
+/// saved value was the preset itself.
+pub fn font_size_pinned_by_old_settings(font_size: u8, preset: i32, primary_scale: f32) -> bool {
+    primary_scale > 1.0 && font_size as i32 == (preset as f32 * primary_scale).round() as i32
+}
+
+/// Whether Settings should show a picker's size as "Auto": `0`, or a
+/// size older Settings pinned (see [`configured_font_height`]).
+pub fn font_size_is_auto(font_size: u8, preset: i32) -> bool {
+    font_size == 0
+        || font_size_pinned_by_old_settings(font_size, preset, primary_monitor_dpi_scale())
+}
+
 /// Scaling of the primary monitor (1.0 = 96 DPI).
 pub fn primary_monitor_dpi_scale() -> f32 {
     let monitors = monitors();
@@ -792,6 +825,10 @@ pub struct PickOverlay {
     /// Label rasteriser and font cache, shared by every monitor and kept
     /// across picks so fonts are set up once per size.
     text: Option<LabelText>,
+    /// The monitor whose window took focus (`show(.., activate: true)`).
+    /// It stays shown while the labels do: hiding it would hand focus
+    /// back to the target, whose keys the hooks can't see.
+    activated: Option<MonitorId>,
 }
 
 /// One monitor's labels while a pick shows them.
@@ -909,6 +946,7 @@ impl PickOverlay {
                     // Any of jumpkey's windows will do: the keys then reach
                     // the hook. The monitor with the most labels.
                     if let Some(shown) = self.shown.iter().max_by_key(|s| s.state.laid.len()) {
+                        self.activated = Some(shown.monitor);
                         let hwnd = self.surfaces[&shown.monitor].hwnd;
                         // Allowed: jumpkey just received the hotkey.
                         let _ = SetForegroundWindow(hwnd);
@@ -940,11 +978,15 @@ impl PickOverlay {
             if state.typed == typed {
                 continue;
             }
-            let need = retype(
+            let need = match retype(
                 state.laid.iter().map(|h| h.label.as_str()),
                 &state.typed,
                 typed,
-            );
+            ) {
+                // The focused window draws empty rather than hide.
+                Retype::Hide if self.activated == Some(shown.monitor) => Retype::Redraw,
+                need => need,
+            };
             state.typed = typed.to_owned();
             let surface = &self.surfaces[&shown.monitor];
             match need {
@@ -971,6 +1013,7 @@ impl PickOverlay {
 
     /// Hide the labels (no-op when hidden).
     pub fn hide(&mut self) {
+        self.activated = None;
         for shown in self.shown.drain(..) {
             if let Some(surface) = self.surfaces.get(&shown.monitor) {
                 unsafe { surface.hide() };
@@ -1971,6 +2014,37 @@ mod color_tests {
     #[test]
     fn rejects_non_hex() {
         assert!(parse_hex_color("#GGHHII").is_err());
+    }
+}
+
+#[cfg(test)]
+mod font_size_tests {
+    use super::*;
+
+    #[test]
+    fn zero_is_the_preset() {
+        assert_eq!(configured_font_height(0, 13, 1.5), 13);
+    }
+
+    #[test]
+    fn a_chosen_size_is_kept() {
+        assert_eq!(configured_font_height(16, 13, 1.0), 16);
+        assert_eq!(configured_font_height(16, 13, 1.5), 16);
+    }
+
+    #[test]
+    fn a_size_old_settings_pinned_means_the_preset() {
+        // 13 x 1.5 = 19.5 -> 20, 30 x 1.5 = 45: what Settings used to save
+        // on a 150 % primary.
+        assert_eq!(configured_font_height(20, 13, 1.5), 13);
+        assert_eq!(configured_font_height(45, 30, 1.5), 30);
+        assert_eq!(configured_font_height(26, 13, 2.0), 13);
+    }
+
+    #[test]
+    fn at_100_percent_nothing_is_reinterpreted() {
+        assert!(!font_size_pinned_by_old_settings(13, 13, 1.0));
+        assert_eq!(configured_font_height(30, 30, 1.0), 30);
     }
 }
 
