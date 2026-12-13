@@ -414,6 +414,8 @@ then rename).
 
 ## 9. UIA calls run on the UI thread with no timeout set
 
+> **Status (2026-12-13):** **fixed.** Step 6 moved searches onto the UIA worker, so the tray, hotkeys and window picker kept working, but a hung app still stopped every element pick: one walk of a hung Everything window waited 131 s, and every press queued behind it. Two causes, found with `examples/hang_probe.rs`: `uiautomation` creates the original client (`CUIAutomation`), which has no timeouts, so a call into a hung window waited until the window answered; and when a one-call search did fail, the fallback walked node by node, each hop waiting again. Now every client jumpkey creates is `CUIAutomation8` with a 2 s connection and 5 s transaction timeout (`new_automation`); a window Windows marks as not responding is skipped without a call (`IsHungAppWindow`); and after a timeout on a window that doesn't answer `WM_NULL` within 250 ms the walk stops instead of falling back. Measured: a not-responding window costs 0.1 ms per search instead of blocking; one that hangs mid-search ends that search after about 5–7.5 s; the other windows keep their labels in multi-window scopes. Active-window scope on a not-responding window says so. Telemetry: `walk.not_responding`.
+
 > **Status (2026-11-21):** open. No connection or transaction timeout is set anywhere.
 
 On a cold cache, `handle_pick_element` searches the UIA tree on the main

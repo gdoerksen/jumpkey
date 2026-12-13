@@ -84,6 +84,14 @@ windows = { version = "0.58", features = [
     "Win32_System_RemoteDesktop",
 ] }
 uiautomation = "0.24"
+# The `windows` that `uiautomation` is built on (0.62, newer than ours),
+# already compiled with these features: jumpkey creates the newer UI
+# Automation client itself so it can set timeouts (src/windows/mod.rs,
+# `new_automation`), and hands it to `uiautomation`.
+uia-windows = { package = "windows", version = "0.62", features = [
+    "Win32_System_Com",
+    "Win32_UI_Accessibility",
+] }
 # Phase 5: per-process-group parallel window walks. Most of the time
 # in `enumerate_windows_filtered` is spent waiting on COM IPC against
 # remote app processes; rayon lets us overlap those waits across
