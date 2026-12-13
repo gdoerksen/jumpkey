@@ -59,6 +59,7 @@ Written once at startup.
 | `qpc_hz`, `tsc_hz` | Clock rates: `QueryPerformanceCounter` ticks/s and CPU cycle-counter rate (`null` if not calibrated). |
 | `machine` | CPU model, cores, RAM, Windows build, VM guess, display adapter, monitors (position, size, DPI), power source and plan. `host_hash` is a hash of the computer name, never the name. Same fields as the harness's run manifest. |
 | `config` | Scope mode, hint order, alphabet length, caching on/off, cache TTL, max elements. |
+| `dpi_awareness` | How the process scales on high-DPI monitors: `per_monitor_v2` (expected, from the embedded manifest), `per_monitor`, `system`, `unaware` or `unknown`. Anything but `per_monitor_v2` can put labels off their targets on scaled monitors (#28). |
 
 ### `pick`
 
@@ -105,6 +106,7 @@ Milestones).
 | `search_queue_us` | How long the search waited for the worker (it runs one job at a time; a cancelled pick's search still finishes first). Element picker only, when the search finished. |
 | `reply_us` | How long the search's result waited for the main loop. |
 | `researches` | Times this pick searched again because the element picked was stale (gone, or moved with labels from the cache) when its action was about to run; 0 normally, at most 2. Each round adds a `search_job` and a `perform` span, and repeats the milestones from `enum_start` on. |
+| `overlay_px` | Pixels in the overlay this pick drew into, cleared and handed to Windows on every frame (today the whole virtual desktop, #12). |
 | `overlay_activated` | The target window is elevated, so the keyboard hook can't see its keys and this pick's overlay took focus instead. |
 | `hook_install_us` | Time to start the pick's input on the input thread: install the keyboard and mouse hooks and the WinEvents, and read the held keys. |
 | `hotkey_source` | `message`: `WM_HOTKEY` was seen by the main loop and `queue_ms` / the `hotkey` milestone are exact. `dispatch`: the pick started some other way (a pick hotkey pressed in scroll mode), so the `hotkey` milestone is when it was handled. |
@@ -150,6 +152,7 @@ milestones. Attributes:
 | `overlay_create` | Creating the overlay window and its buffer (first press only). | |
 | `overlay_state` | Laying out and preparing the hints. | `n` |
 | `render` | Drawing the first frame and handing it to Windows. | |
+| `retype` | Redrawing the labels after a key narrowed them (one per key that changed what shows), including the hand-off to Windows. | |
 | `show` | Showing the overlay without taking focus (schema 1–2: `show_focus`, which also took keyboard focus). `activated`: it took focus anyway, for an elevated target. | `activated` |
 | `perform` | Running the chosen action, on the worker thread. `precheck`: the check before acting. `ok`: where its label was. `moved_acted`: moved, but acted on, since its labels came from a search for this pick. `gone`, `moved`: not acted on (`ok` false; the pick searches again, or gives up after 2). `skipped`: not checked. Window picks don't record it. | `action`, `queue_us`, `invoke_path`, `precheck`, `ok` |
 

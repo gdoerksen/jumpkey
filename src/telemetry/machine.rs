@@ -51,6 +51,7 @@ pub fn session_record(session: &str, info: &SessionInfo) -> Value {
         "qpc_hz": qpc_freq(),
         "tsc_hz": tsc_hz(),
         "machine": machine(),
+        "dpi_awareness": info.dpi_awareness,
         "config": {
             "scope": info.scope,
             "hint_order": info.hint_order,

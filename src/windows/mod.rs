@@ -53,7 +53,10 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AreDpiAwarenessContextsEqual, GetAwarenessFromDpiAwarenessContext,
+    GetThreadDpiAwarenessContext, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_PER_MONITOR_AWARE,
+    DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
@@ -466,13 +469,6 @@ impl WindowsBackend {
         cache: SharedCache,
         max_elements_global: usize,
     ) -> anyhow::Result<Self> {
-        // PerMonitorV2 ensures `GetBoundingRectangle` returns physical
-        // pixels matching the overlay's coordinate space on high-DPI
-        // displays. Best-effort: ignore "already set" / older-OS errors.
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
-
         let automation = UIAutomation::new().context("initializing UI Automation client")?;
         let cache_request = build_cache_request(&automation)
             .context("building UIA cache request for prefetched properties/patterns")?;
@@ -2486,6 +2482,59 @@ unsafe fn send_accessibility_probe(hwnd: HWND) {
             None,
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// DPI awareness (review #28)
+// ---------------------------------------------------------------------------
+
+/// How the calling thread scales, as a telemetry / log string:
+/// `per_monitor_v2`, `per_monitor`, `system`, `unaware` or `unknown`.
+fn awareness_name(ctx: DPI_AWARENESS_CONTEXT) -> &'static str {
+    // SAFETY: plain queries on a context handle Windows gave us.
+    unsafe {
+        if AreDpiAwarenessContextsEqual(ctx, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool() {
+            return "per_monitor_v2";
+        }
+        match GetAwarenessFromDpiAwarenessContext(ctx) {
+            DPI_AWARENESS_PER_MONITOR_AWARE => "per_monitor",
+            DPI_AWARENESS_SYSTEM_AWARE => "system",
+            DPI_AWARENESS_UNAWARE => "unaware",
+            _ => "unknown",
+        }
+    }
+}
+
+/// Make sure the process is Per-Monitor-V2 DPI aware, and say what it
+/// ended up as. The embedded manifest (`branding/jumpkey.exe.manifest`)
+/// normally sets it before any code runs; for a build without it (a GNU
+/// target, a test harness) this sets it at runtime, which only works
+/// before the first window exists, so call it first thing.
+pub fn ensure_dpi_awareness() -> &'static str {
+    // SAFETY: no preconditions.
+    let before = awareness_name(unsafe { GetThreadDpiAwarenessContext() });
+    if before == "per_monitor_v2" {
+        tracing::info!(dpi_awareness = before, "DPI awareness from the manifest");
+        return before;
+    }
+    // SAFETY: no preconditions; fails harmlessly once awareness is fixed.
+    let set = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // SAFETY: no preconditions.
+    let after = awareness_name(unsafe { GetThreadDpiAwarenessContext() });
+    if after == "per_monitor_v2" {
+        tracing::info!(
+            dpi_awareness = after,
+            was = before,
+            "DPI awareness set at runtime"
+        );
+    } else {
+        tracing::warn!(
+            dpi_awareness = after,
+            error = ?set.err(),
+            "not per-monitor DPI aware: labels may be offset on scaled monitors"
+        );
+    }
+    after
 }
 
 #[cfg(test)]
