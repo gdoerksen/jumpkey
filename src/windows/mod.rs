@@ -11,6 +11,7 @@
 #[cfg(feature = "telemetry")]
 pub(crate) mod bench_labels;
 pub mod config_watcher;
+pub mod elevation;
 pub mod hotkey;
 pub mod input;
 pub mod ipc;
@@ -59,8 +60,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-    SendMessageTimeoutW, SetCursorPos, SMTO_ABORTIFHUNG, WM_GETOBJECT,
+    EnumChildWindows, GetClassNameW, GetCursorPos, GetWindowThreadProcessId, SendMessageTimeoutW,
+    SetCursorPos, SMTO_ABORTIFHUNG, WM_GETOBJECT,
 };
 
 use crate::app::{
@@ -1128,13 +1129,15 @@ pub fn hwnd_of(window: WindowRef) -> HWND {
 /// monitor [`ScopeMode::ActiveMonitor`] targets. The search and the
 /// label order both read it, so they can't disagree if focus or the
 /// cursor moves during the UIA walk.
-pub fn capture_context() -> PickContext {
+///
+/// `foreground` is normally `GetForegroundWindow()`; a pick that replaces
+/// another one on an activated overlay passes that pick's window instead.
+pub fn capture_context(foreground: HWND) -> PickContext {
     use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
 
     // SAFETY: these Win32 queries have no preconditions; every
     // failure is mapped to `None` / a null handle and handled below.
     unsafe {
-        let foreground = GetForegroundWindow();
         let mut pt = POINT { x: 0, y: 0 };
         let cursor = GetCursorPos(&mut pt).ok().map(|_| (pt.x, pt.y));
 
@@ -1531,7 +1534,8 @@ pub(crate) fn walk_window(
         "walk",
         kind = if is_browser { "browser" } else { "desktop" },
         // SAFETY: no preconditions.
-        foreground = unsafe { GetForegroundWindow() } == hwnd,
+        foreground =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == hwnd,
         process.executable.name = tracing::field::Empty,
         visited = tracing::field::Empty,
         pre_dedup = tracing::field::Empty,
@@ -1689,7 +1693,8 @@ pub(crate) fn walk_window(
             exe: exe.as_deref(),
             is_browser,
             // SAFETY: no preconditions.
-            foreground: unsafe { GetForegroundWindow() } == hwnd,
+            foreground: unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                == hwnd,
             window,
             visited: stats.visited,
             max_depth: stats.max_depth,

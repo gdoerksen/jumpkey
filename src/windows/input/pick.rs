@@ -80,22 +80,31 @@ pub struct PickHook {
     pub(super) link: Link,
     pub(super) mode: u64,
     pub(super) phase: Arc<AtomicU8>,
-    pub(super) events: Receiver<PickEvent>,
+    pub(super) events: Receiver<(i64, PickEvent)>,
     pub(super) posted: Arc<AtomicU64>,
     pub(super) taken: Arc<AtomicU64>,
     pub(super) install_us: u64,
 }
 
 impl PickHook {
-    /// Searching or labels showing. Set [`Phase::Picking`] **before**
-    /// showing the labels.
-    pub fn set_phase(&self, phase: Phase) {
-        self.phase.store(phase_code(phase), Ordering::Release);
+    /// Labels are about to show: call **before** showing them, so no
+    /// key typed once they show reaches the app. `activated`: the
+    /// overlay takes focus (an elevated target), so focus moving to any
+    /// other window, the target included, cancels the pick (the hook
+    /// can't see the target's keys, so labels would be stuck).
+    pub fn set_picking(&self, activated: bool) {
+        let code = if activated {
+            PICKING_ACTIVATED
+        } else {
+            PICKING
+        };
+        self.phase.store(code, Ordering::Release);
     }
 
-    /// Events posted since the last call, in order. Also tells the
-    /// watchdog the main thread is alive.
-    pub fn drain(&self) -> Vec<PickEvent> {
+    /// Events posted since the last call, in order, each with the QPC
+    /// time the hook saw it. Also tells the watchdog the main thread is
+    /// alive.
+    pub fn drain(&self) -> Vec<(i64, PickEvent)> {
         let posted = self.posted.load(Ordering::Acquire);
         let events = self.events.try_iter().collect();
         self.taken.store(posted, Ordering::Release);
@@ -115,17 +124,14 @@ impl Drop for PickHook {
     }
 }
 
-fn phase_code(p: Phase) -> u8 {
-    match p {
-        Phase::Searching => 0,
-        Phase::Picking => 1,
-    }
-}
+/// Phase codes: 0 searching (the initial value), then one of these.
+const PICKING: u8 = 1;
+const PICKING_ACTIVATED: u8 = 2;
 
 /// What the input thread needs to build a [`PickState`].
 pub(super) struct Setup {
     pub(super) chords: Chords,
-    pub(super) out: Sender<PickEvent>,
+    pub(super) out: Sender<(i64, PickEvent)>,
     pub(super) main_tid: u32,
     pub(super) wake: u32,
     pub(super) foreground: isize,
@@ -190,7 +196,7 @@ impl Setup {
 pub(super) struct PickState {
     filter: PickFilter,
     tracker: KeyTracker,
-    out: Sender<PickEvent>,
+    out: Sender<(i64, PickEvent)>,
     main_tid: u32,
     wake: u32,
     foreground: isize,
@@ -209,13 +215,14 @@ pub(super) struct PickState {
 impl PickState {
     fn phase(&self) -> Phase {
         match self.phase.load(Ordering::Acquire) {
-            1 => Phase::Picking,
+            PICKING | PICKING_ACTIVATED => Phase::Picking,
             _ => Phase::Searching,
         }
     }
 
+    /// Labels show on an overlay that took focus.
     fn post(&mut self, e: PickEvent) {
-        if self.ended || self.out.send(e).is_err() {
+        if self.ended || self.out.send((now_qpc(), e)).is_err() {
             return;
         }
         if self.taken.load(Ordering::Acquire) == self.sent {
@@ -306,8 +313,11 @@ impl PickState {
     }
 
     /// `hwnd` came to the front (jumpkey's own windows don't report).
+    /// Once an activated overlay holds the focus, any other window
+    /// coming to the front cancels, even the target.
     pub(super) fn on_foreground(&mut self, hwnd: HWND) {
-        if !same_top_level(hwnd, self.foreground) {
+        let phase = self.phase.load(Ordering::Acquire);
+        if foreground_cancels(phase, same_top_level(hwnd, self.foreground)) {
             self.post(PickEvent::Cancel(CancelBy::FocusLost));
         }
     }
@@ -315,6 +325,25 @@ impl PickState {
     pub(super) fn on_lock(&mut self) {
         self.post(PickEvent::Cancel(CancelBy::Lock));
     }
+}
+
+/// Whether a window coming to the front cancels the pick, given the
+/// phase code and whether that window is the pick's target. Normally only
+/// another window does. Once an activated overlay (an elevated target)
+/// shows the labels it holds the focus, so the target coming back (a
+/// click inside it) cancels too: the overlay would no longer get the keys.
+fn foreground_cancels(phase: u8, is_target: bool) -> bool {
+    phase == PICKING_ACTIVATED || !is_target
+}
+
+/// QPC ticks now (the same clock as telemetry's milestones).
+fn now_qpc() -> i64 {
+    let mut v = 0i64;
+    // SAFETY: a valid out-pointer; QPC can't fail on XP and later.
+    unsafe {
+        let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut v);
+    }
+    v
 }
 
 /// Whether `key` is down right now (`GetAsyncKeyState`). Modifiers
@@ -341,5 +370,29 @@ fn pick_key(info: &KBDLLHOOKSTRUCT) -> PickKey {
     } else {
         let (os, qwerty) = key_chars(info.vkCode, info.scanCode);
         PickKey::Char { os, qwerty }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_activated_overlay_cancels_when_the_target_comes_back() {
+        const SEARCHING: u8 = 0;
+        for (phase, is_target, cancels) in [
+            (SEARCHING, true, false),
+            (SEARCHING, false, true),
+            (PICKING, true, false),
+            (PICKING, false, true),
+            (PICKING_ACTIVATED, true, true),
+            (PICKING_ACTIVATED, false, true),
+        ] {
+            assert_eq!(
+                foreground_cancels(phase, is_target),
+                cancels,
+                "phase {phase}, target {is_target}"
+            );
+        }
     }
 }

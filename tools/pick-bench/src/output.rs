@@ -31,6 +31,8 @@ pub struct Manifest {
     pub block_size: usize,
     pub hotkey: String,
     pub hold_ms: u64,
+    /// `--focus-wait` was on (Esc waited for jumpkey to take focus).
+    pub focus_wait: bool,
     pub machine: Machine,
     pub warnings: Vec<String>,
     /// Filled in at the end of the run.
@@ -110,9 +112,12 @@ pub struct Iteration {
     pub iter: usize,
     /// Hotkey sent → a jumpkey top-level window became visible.
     pub hotkey_to_visible_us: Option<u64>,
-    /// Visible → jumpkey owns the foreground (current overlay takes
-    /// focus; a future no-activate overlay never will, so `None`).
+    /// Visible → jumpkey owns the foreground, within the first 20 ms.
+    /// `None` for a no-activate overlay (roadmap step 6 PR 4b).
     pub visible_to_foreground_us: Option<u64>,
+    /// The target window stayed in front from the hotkey until the
+    /// labels closed.
+    pub foreground_kept: Option<bool>,
     pub esc_to_hidden_us: Option<u64>,
     /// Longest stretch jumpkey's main thread went without handling a
     /// message, hotkey → hidden (`win::probe`). `None` with `--no-probe`

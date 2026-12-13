@@ -103,6 +103,7 @@ impl PickTrace {
             search_queue_us = Empty,
             reply_us = Empty,
             hook_install_us = Empty,
+            overlay_activated = Empty,
             hotkey_source,
             queue_ms,
             since_foreground_change_ms = since_fg,
@@ -145,6 +146,11 @@ impl PickTrace {
     /// took on the input thread.
     pub fn hook_installed(&self, micros: u64) {
         self.span.record("hook_install_us", micros);
+    }
+
+    /// Record whether the overlay takes focus (an elevated target).
+    pub fn overlay_activated(&self, yes: bool) {
+        self.span.record("overlay_activated", yes);
     }
 
     /// Record how the pick ended. The record is written once every

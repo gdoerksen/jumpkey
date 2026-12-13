@@ -391,15 +391,17 @@ impl ScrollMode {
                 return (Verdict::Swallow, self.exit(ExitReason::Hotkey));
             }
         }
-        for (chord, kind) in [
-            (self.chords.pick_element, PickKind::Element),
-            (self.chords.pick_window, PickKind::Window),
-        ] {
-            if chord.is_some_and(|c| c.matches(&ev)) {
-                let mut fx = self.exit(ExitReason::Pick);
-                fx.push(Effect::RunPick(kind));
-                return (Verdict::Swallow, fx);
-            }
+        if self.chords.pick_element.is_some_and(|c| c.matches(&ev)) {
+            let mut fx = self.exit(ExitReason::Pick);
+            fx.push(Effect::RunPick(PickKind::Element));
+            return (Verdict::Swallow, fx);
+        }
+        if self.chords.pick_window.is_some_and(|c| c.matches(&ev)) {
+            // Passed on to RegisterHotKey, which ends scroll mode and
+            // starts the window picker through the main loop: the hotkey
+            // message is what lets jumpkey bring the picked window to the
+            // front (see `app::keys::PickFilter`).
+            return (Verdict::Pass, vec![]);
         }
         if self.chords.open_settings.is_some_and(|c| c.matches(&ev)) {
             let mut fx = self.exit(ExitReason::Settings);
@@ -1129,22 +1131,29 @@ mod tests {
     }
 
     #[test]
-    fn pick_hotkeys_exit_then_run_the_pick() {
-        for (mods, kind) in [
-            ([CTRL, SHIFT], PickKind::Element),
-            ([CTRL, ALT], PickKind::Window),
-        ] {
-            let mut r = Rig::new();
-            for m in mods {
-                r.ev(m, true);
-            }
-            let (v, fx) = r.ev(SPACE, true);
-            assert_eq!(v, Verdict::Swallow);
-            assert_eq!(
-                fx,
-                vec![Effect::Exit(ExitReason::Pick), Effect::RunPick(kind)]
-            );
+    fn the_element_hotkey_exits_then_runs_the_pick() {
+        let mut r = Rig::new();
+        for m in [CTRL, SHIFT] {
+            r.ev(m, true);
         }
+        let (v, fx) = r.ev(SPACE, true);
+        assert_eq!(v, Verdict::Swallow);
+        assert_eq!(
+            fx,
+            vec![
+                Effect::Exit(ExitReason::Pick),
+                Effect::RunPick(PickKind::Element)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_window_hotkey_passes_through_to_windows() {
+        let mut r = Rig::new();
+        for m in [CTRL, ALT] {
+            r.ev(m, true);
+        }
+        assert_eq!(r.ev(SPACE, true), (Verdict::Pass, vec![]));
     }
 
     #[test]

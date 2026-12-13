@@ -59,7 +59,8 @@ harness's own numbers, per scope / scenario / pattern / build.
 | Field | Meaning |
 |---|---|
 | `hotkey_to_visible_us` | Hotkey sent → a jumpkey window became visible. Both timestamps are `QueryPerformanceCounter`, which is system-wide, so the number is accurate across processes. |
-| `visible_to_foreground_us` | Visible → jumpkey owns the foreground (today's overlay takes focus; a future no-activate overlay won't, so this becomes empty). |
+| `visible_to_foreground_us` | Visible → jumpkey owns the foreground, sampled for 20 ms after the overlay appears. Empty when the overlay doesn't take focus (from roadmap step 6 PR 4b, except for elevated targets). |
+| `foreground_kept` | The target window stayed in front from the hotkey until the overlay closed (sampled when the overlay appears, every 2 ms for the next 20 ms and through any `--hold-ms`, and after it closes). True from PR 4b. |
 | `jumpkey_cpu_ms` | jumpkey CPU from hotkey to overlay hidden (`QueryProcessCycleTime`, converted with the measured TSC rate). |
 | `target_cpu_ms` | CPU used over the same interval by the target window's process **plus its descendants running the same exe**. Chromium and Electron build the accessibility tree in renderer processes (same exe), so the window's own process isn't enough; other images are left out so the shell `explorer.exe` doesn't pull in every app started from Start, nor VS Code / Terminal their shells. This is the cost jumpkey puts on the app you're using. |
 | `between_*` | Since the previous overlay closed: window switching, dwell time, and what jumpkey did in the background meanwhile (cache warming). |
@@ -219,7 +220,11 @@ Changing one means updating pick-bench in the same PR:
    raising `EVENT_OBJECT_SHOW`; **closed** = that window raising
    `EVENT_OBJECT_HIDE`. No window class or count is assumed, so
    per-monitor overlay windows work too.
-5. Esc closes the overlay.
+5. Esc closes the overlay, whichever window has the focus: jumpkey reads
+   it through its keyboard hook (roadmap step 6 PR 4a), so pick-bench
+   sends it 20 ms after the overlay appears without waiting for jumpkey
+   to take focus. Builds older than PR 4a need that wait: run them with
+   `--focus-wait`.
 6. Optional, telemetry builds only: `JUMPKEY_BENCH_RUN_LABEL` tags
    records with the run id; `JUMPKEY_BENCH_DWMFLUSH=1` makes jumpkey wait
    for the compositor after showing the overlay, to time "pixels on

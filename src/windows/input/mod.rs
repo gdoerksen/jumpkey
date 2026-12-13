@@ -748,7 +748,7 @@ mod tests {
                 return;
             }
         };
-        p.set_phase(crate::app::keys::Phase::Picking);
+        p.set_picking(false);
         assert!(p.drain().is_empty());
         let old = p.mode;
         // Nothing taken is down: the hooks go at once.

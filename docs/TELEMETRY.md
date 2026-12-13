@@ -37,13 +37,13 @@ Records go to `%LOCALAPPDATA%\jumpkey\telemetry\telemetry.YYYY-MM-DD.jsonl`
 press:
 
 ```
-telemetry: pick element 1062.4 ms (picked): refresh_layout 0.0, capture_ctx 0.0, enumerate 861.1, sort 0.2, labels 2.3, overlay_state 9.0, render 6.8, show_focus 4.4, perform 21.5; shown at 884.7 ms
+telemetry: pick element 1062.4 ms (picked): refresh_layout 0.0, capture_ctx 0.0, enumerate 861.1, sort 0.2, labels 2.3, overlay_state 9.0, render 6.8, show 0.3, perform 21.5; shown at 884.7 ms
 ```
 
 ## Records
 
 One JSON object per line. Every record has `record` (its kind),
-`schema` (format version, currently 2) and `session` (random id per
+`schema` (format version, currently 3) and `session` (random id per
 jumpkey run). `bench/schema-example.jsonl` has one example of each; a
 test checks the real output against it.
 
@@ -72,6 +72,11 @@ Since schema 2 the search and the action run on a worker thread
 keys. The worker's spans are in the same record, with their own
 `thread`.
 
+Since schema 3 the overlay doesn't take focus: the app keeps it, and
+the keys come from the input thread's keyboard hook (`jumpkey-input`).
+`shown` and `key_complete` keep their names with that meaning (see
+Milestones).
+
 | Field | Meaning |
 |---|---|
 | `trace_id`, `seq` | Ids within the session. |
@@ -93,12 +98,13 @@ keys. The worker's spans are in the same record, with their own
 | `scope` | Scope mode at the time. |
 | `count` | Hints shown. |
 | `outcome` | `picked`, `cancelled`, `empty` (nothing to show), `error` (the search or the overlay failed), or `interrupted` (jumpkey exited while the action ran). |
-| `cancel_by` | Only when `outcome` is `cancelled`: how the pick was closed, while searching or while the labels showed. `esc`: Esc pressed. `click`: a mouse button was pressed (the click still reaches the app). `focus_lost`: another window came to the front (Alt+Tab, the Windows key, another window taking focus). `wheel`: the mouse wheel was turned. `lock`: the session locked or the desktop switched. `hotkey`: the same picker's hotkey again. `other_hotkey`: another of jumpkey's hotkeys (the other picker, scroll mode, Settings), which then runs. `stalled`: jumpkey's main thread didn't take input for 2 s, so the keyboard hook gave the keys back. `quit`: jumpkey exited. Keys, clicks, the wheel and window changes come from the input thread's hooks. |
+| `cancel_by` | Only when `outcome` is `cancelled`: how the pick was closed, while searching or while the labels showed. `esc`: Esc pressed. `click`: a mouse button was pressed (the click still reaches the app). `focus_lost`: another window came to the front (Alt+Tab, the Windows key, another window taking focus); for an admin window's pick (`overlay_activated`), also a click inside that window while the labels show, since the labels had the focus. `wheel`: the mouse wheel was turned. `lock`: the session locked or the desktop switched. `hotkey`: the same picker's hotkey again. `other_hotkey`: another of jumpkey's hotkeys (the other picker, scroll mode, Settings), which then runs. `stalled`: jumpkey's main thread didn't take input for 2 s, so the keyboard hook gave the keys back. `quit`: jumpkey exited. Keys, clicks, the wheel and window changes come from the input thread's hooks. |
 | `modifier` | Modifier on the completing keystroke: `none`, `ctrl`, `shift` (element picker). |
 | `keystrokes`, `backspaces` | Characters typed and backspaces pressed in the overlay. |
 | `from_cache` | The search was served from the element cache. |
 | `search_queue_us` | How long the search waited for the worker (it runs one job at a time; a cancelled pick's search still finishes first). Element picker only, when the search finished. |
 | `reply_us` | How long the search's result waited for the main loop. |
+| `overlay_activated` | The target window is elevated, so the keyboard hook can't see its keys and this pick's overlay took focus instead. |
 | `hook_install_us` | Time to start the pick's input on the input thread: install the keyboard and mouse hooks and the WinEvents, and read the held keys. |
 | `hotkey_source` | `message`: `WM_HOTKEY` was seen by the main loop and `queue_ms` / the `hotkey` milestone are exact. `dispatch`: the pick started some other way (a pick hotkey pressed in scroll mode), so the `hotkey` milestone is when it was handled. |
 | `queue_ms` | How long `WM_HOTKEY` waited in the queue before the main loop got it. |
@@ -143,7 +149,7 @@ milestones. Attributes:
 | `overlay_create` | Creating the overlay window and its buffer (first press only). | |
 | `overlay_state` | Laying out and preparing the hints. | `n` |
 | `render` | Drawing the first frame and handing it to Windows. | |
-| `show_focus` | Showing the overlay and taking keyboard focus. | |
+| `show` | Showing the overlay without taking focus (schema 1–2: `show_focus`, which also took keyboard focus). `activated`: it took focus anyway, for an elevated target. | `activated` |
 | `perform` | Running the chosen action, on the worker thread. | `action`, `queue_us`, `invoke_path`, `ok` |
 
 Span names and attributes may change as the code changes (bump `schema`
@@ -163,8 +169,8 @@ analysis scripts treat a missing milestone as an error.
 | `elements_ready` | ✓ | | Elements found (on the worker; `reply_us` later the main thread has them). |
 | `labels_ready` | ✓ | ✓ | Labels assigned (the window picker has it from schema 2). |
 | `first_ulw` | ✓ | ✓ | First frame handed to Windows (`UpdateLayeredWindow`), not yet visible. |
-| `shown` | ✓ | ✓ | Overlay shown and focused. |
-| `key_complete` | ✓ | ✓ | Label completed or Esc pressed. |
+| `shown` | ✓ | ✓ | Overlay shown. From schema 3 it doesn't take focus (the app keeps it), except for an elevated target (`overlay_activated`); schema 1–2 also took keyboard focus, so `first_ulw → shown` is shorter from 3. |
+| `key_complete` | ✓ | ✓ | The labels closed: label completed, Esc, or a click, wheel or window change. From schema 3 it is when the keyboard hook saw that input, not when the main loop handled it. |
 | `action_done` | ✓ | ✓ | Action finished (only when something was picked; on the worker for elements). |
 
 `elements_ready`, `labels_ready` are absent when nothing was found

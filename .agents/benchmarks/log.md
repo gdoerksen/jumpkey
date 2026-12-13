@@ -14,6 +14,69 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-12: no-activate pick overlay (roadmap step 6, PR 4b)
+
+**Verdict: faster everywhere, and the re-search after every pick (#48)
+is gone.** The overlay no longer takes focus (except for an elevated
+target); the app keeps it while labels show.
+
+- **Builds:** A = `1a4668f` (main, PR 4a), B = PR 4b
+  (`feat/step6-no-activate`, uncommitted build). Release with
+  `telemetry`. pick-bench now sends Esc 20 ms after the overlay appears
+  instead of waiting for jumpkey to take focus (both builds read Esc
+  from the hook).
+- **Commands:** `pick-bench --preset baseline --exe-a … --exe-b …`
+  (`191708-ab-step6-pr4b`, every scenario, 30 presses per build) and
+  `--scenario dense-list --scenario explorer-folder --scope all_windows
+  --pattern switch-then-press:300 --pattern repeat-press:300`
+  (`200208-ab-step6-pr4b-allwin`).
+
+**A/B, hotkey → visible (ms), active window:**
+
+| Scenario | repeat-press:300 A / B | switch-then-press:300 A / B | switch-then-press:2000 A / B |
+|---|---|---|---|
+| dense-list | 33.3 / 27.2 | 170.7 / 162.1 | 173.0 / 160.6 |
+| edge-cases | 29.2 / 25.1 | 137.9 / 128.3 | 139.0 / 129.1 |
+| edge-dense-list | 26.9 / 27.7 | 171.0 / 162.1 | 175.9 / 164.2 |
+| explorer-folder | 27.4 / 25.6 | 162.0 / 151.6 | 161.5 / 150.7 |
+| form | 30.3 / 27.2 | 48.1 / 37.1 | 51.1 / 43.5 |
+| long-feed | 29.5 / 27.7 | 245.8 / 234.7 | 244.9 / 233.5 |
+| nested-menu | 31.4 / 24.6 | 46.4 / 35.7 | 49.6 / 37.4 |
+| tabs | 28.1 / 27.7 | 46.0 / 34.8 | 50.0 / 40.9 |
+| terminal-split | 15.7 / 23.8 | 29.1 / 28.5 | 32.1 / 33.6 |
+| vscode-repo | 28.6 / 25.5 | 82.3 / 68.8 | 72.3 / 65.0 |
+
+- 27 of 30 rows faster, mostly 8–12 ms (4–25 %): taking focus cost more
+  than the 0.5–3 ms the plan expected. p95 lower in 26 rows. No
+  timeouts. `all_windows`: 4–10 % faster (dense-list 233.8 → 224.0,
+  explorer-folder 225.7 → 213.6 on switch-then-press:300).
+- **#48 gone:** target CPU between repeat presses fell ~85 % (dense-list
+  43.2 → 6.8 ms, vscode-repo 150.5 → 34.0, explorer-folder 5.5 → 0.8);
+  jumpkey's own between-press CPU 0.7 → 0.2 ms. The target never loses
+  the foreground, so the pre-warmer isn't triggered after a pick.
+- jumpkey CPU per press 45.1 → 33.1 ms (−27 %); `all_windows` 72.7 →
+  60.5 ms. Esc → hidden p50 1.0–1.4 vs 1.2–2.0 ms. Idle CPU 0.038 % vs
+  0.027 % of one core.
+- `foreground_kept` true on every B press (300 of 300, plus 120 in
+  `all_windows`).
+- **terminal-split repeat-press:300 +8.1 ms** is the cache-TTL edge
+  again (PR 4a entry): B got 11 cache hits to A's 18. Hits alone were
+  14.3 vs 16.7 ms (n = 11), misses 29.1 vs 28.3; not settled, watch it.
+
+**Live checks** (`step6-pr4b-2`, 10 repeats): all 19 cases pass,
+including `focus-kept` (flipped in `expected-main.json`) and two new
+ones. The first run (`step6-pr4b`) failed the new
+`switch-to-window-pick` 10/10: with the hook taking the window
+picker's hotkey, jumpkey never got `WM_HOTKEY`, and Windows refused
+`SetForegroundWindow` (logged every time). The pick filter and scroll
+mode now pass that chord on to `RegisterHotKey`;
+`switch-to-window-pick` and the new `scroll-to-window-pick` pass 10/10.
+The A/B above ran before that change, which only affects the window
+hotkey during a pick or scroll mode.
+
+**Not verified:** the elevated-target fallback (overlay takes focus)
+needs a hand test in an admin window.
+
 ## 2026-12-12: pick keys from the keyboard hook (roadmap step 6, PR 4a)
 
 **Verdict: within noise; one real cost (+0.7 ms, the hook install)
