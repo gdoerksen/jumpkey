@@ -339,7 +339,7 @@ impl Drop for Wheel {
 }
 
 fn run(cfg: MotionConfig, rx: Receiver<Cmd>, real: RealMods) {
-    let uia = UIAutomation::new().ok();
+    let uia = crate::windows::new_automation().ok();
     let epoch = Instant::now();
     let now = || epoch.elapsed().as_secs_f64() * 1000.0;
     let mut motion = Motion::new(cfg);

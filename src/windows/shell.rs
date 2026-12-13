@@ -302,6 +302,9 @@ pub struct Shell {
     /// The last pick searched only an elevated window (scope: active
     /// window), so an empty result means jumpkey couldn't see inside it.
     searched_only_elevated: bool,
+    /// The last pick searched only its target window (scope: active
+    /// window).
+    searched_only_target: bool,
     /// When the hook saw the pick input being handled (QPC), so
     /// `key_complete` is the key's time, not when the main loop got it.
     input_qpc: Option<i64>,
@@ -346,6 +349,7 @@ impl Shell {
             activate_overlay: false,
             pick_target: HWND::default(),
             searched_only_elevated: false,
+            searched_only_target: false,
             input_qpc: None,
             overlay: PickOverlay::new(),
             traces: HashMap::new(),
@@ -630,8 +634,8 @@ impl Shell {
         // picks.
         self.activate_overlay = crate::windows::elevation::target_is_elevated(target);
         trace.overlay_activated(self.activate_overlay);
-        self.searched_only_elevated =
-            self.activate_overlay && req.search.scope == ScopeMode::ActiveWindow;
+        self.searched_only_target = req.search.scope == ScopeMode::ActiveWindow;
+        self.searched_only_elevated = self.activate_overlay && self.searched_only_target;
         if self.activate_overlay {
             tracing::info!("elevated target: the overlay takes focus for this pick");
         }
@@ -780,6 +784,20 @@ impl Shell {
                             "This window is running as administrator, so jumpkey can't \
                              see inside it.\n\nThe window picker still works here. To \
                              pick elements in admin windows, run jumpkey as administrator.",
+                        );
+                    }
+                    // Only a window that stopped responding was searched: the
+                    // search skips it (or gave up on it) rather than wait.
+                    PickKind::Element
+                        if self.searched_only_target
+                            && crate::windows::is_not_responding(self.pick_target) =>
+                    {
+                        tracing::info!("no elements: the target window is not responding");
+                        notification::info(
+                            "jumpkey",
+                            "This window isn't responding, so jumpkey can't see inside \
+                             it.\n\nThe window picker still works. Try again once the \
+                             app responds.",
                         );
                     }
                     PickKind::Element => {

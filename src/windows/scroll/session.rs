@@ -11,7 +11,6 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 use anyhow::Result;
-use uiautomation::UIAutomation;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, PostThreadMessageW, SetCursorPos,
@@ -141,7 +140,7 @@ impl ScrollSession {
                 let wake = || unsafe {
                     let _ = PostThreadMessageW(main_thread_id, wake_message, WPARAM(0), LPARAM(0));
                 };
-                let Ok(uia) = UIAutomation::new() else {
+                let Ok(uia) = crate::windows::new_automation() else {
                     return;
                 };
                 let hwnd = HWND(raw as *mut core::ffi::c_void);

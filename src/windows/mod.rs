@@ -192,6 +192,10 @@ struct WalkStats {
     /// Page `Document`s with a real on-screen rect but no children: a
     /// tab whose accessibility tree Chromium hasn't built yet (#53).
     empty_documents: usize,
+    /// The walk stopped because a call into the window timed out
+    /// ([`is_timeout`]): a one-call search while the window wasn't
+    /// answering, or any single node-by-node hop.
+    stuck: bool,
 }
 
 impl WalkStats {
@@ -469,7 +473,7 @@ impl WindowsBackend {
         cache: SharedCache,
         max_elements_global: usize,
     ) -> anyhow::Result<Self> {
-        let automation = UIAutomation::new().context("initializing UI Automation client")?;
+        let automation = new_automation()?;
         let cache_request = build_cache_request(&automation)
             .context("building UIA cache request for prefetched properties/patterns")?;
         let desktop_condition = build_desktop_condition(&automation)
@@ -481,6 +485,13 @@ impl WindowsBackend {
             cache_request,
             desktop_condition,
         })
+    }
+
+    /// Override this client's UI Automation timeouts (see
+    /// [`set_uia_timeouts`]); used by `examples/hang_probe.rs`.
+    pub fn set_uia_timeouts(&self, connection_ms: u32, transaction_ms: u32) -> anyhow::Result<()> {
+        set_uia_timeouts(&self.automation, connection_ms, transaction_ms)
+            .context("setting UI Automation timeouts")
     }
 
     /// Hand out a clone of the shared cache handle so the pre-warm
@@ -766,7 +777,7 @@ impl WindowsBackend {
                         windows = windows.len() as u64
                     )
                     .entered();
-                    let automation = match UIAutomation::new() {
+                    let automation = match new_automation() {
                         Ok(a) => a,
                         Err(e) => {
                             tracing::warn!(pid, error = ?e,
@@ -958,6 +969,137 @@ fn dpi_at(b: Bounds) -> u32 {
     match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) } {
         Ok(()) if x > 0 => x,
         _ => 96,
+    }
+}
+
+/// How long UI Automation waits to connect to an app's provider.
+/// Normal connections take a few ms (the walk's `root` span: p99 16 ms
+/// over 6,000 bench walks).
+pub const UIA_CONNECTION_TIMEOUT_MS: u32 = 2_000;
+/// How long one UI Automation call may wait for an app to answer.
+/// Without a limit, a call into an app that stopped responding waited
+/// until it answered again: 131 s once. A desktop app's whole search
+/// takes 47 ms typically and 152 ms at p99 (5,400 bench walks; two took
+/// 4.3 s, in one press while the bench was starting up). Measured on one
+/// fast machine: an older one may need more.
+pub const UIA_TRANSACTION_TIMEOUT_MS: u32 = 2_000;
+/// The same limit while fetching a browser window's whole tree in one
+/// call ([`fetch_browser_tree`]): big pages have taken up to 5.1 s (2 of
+/// 10,600 bench fetches took over 5 s; a fetch that times out falls back
+/// to the node-by-node walk).
+pub const UIA_BROWSER_FETCH_TIMEOUT_MS: u32 = 5_000;
+
+/// UI Automation's "the call timed out" error (`UIA_E_TIMEOUT`).
+const UIA_E_TIMEOUT: i32 = 0x8013_1505_u32 as i32;
+
+/// Did a UI Automation call fail because it timed out?
+fn is_timeout(e: &uiautomation::Error) -> bool {
+    e.code() == UIA_E_TIMEOUT
+}
+
+/// Is `e` (or an error it wraps) a UI Automation timeout?
+fn chain_has_timeout(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<uiautomation::Error>()
+            .is_some_and(is_timeout)
+    })
+}
+
+/// How long [`answers`] waits for a window that a UI Automation call
+/// just timed out on. A responsive window answers in well under 1 ms.
+const ANSWER_WAIT_MS: u32 = 250;
+
+/// Has Windows marked `hwnd`'s app as not responding (no messages
+/// handled for 5 s)? Costs no call into the app.
+pub fn is_not_responding(hwnd: HWND) -> bool {
+    // SAFETY: no preconditions; a stale HWND reads as false.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(hwnd) }.as_bool()
+}
+
+/// Does `hwnd`'s thread handle a message within `wait_ms`? Returns at
+/// once for a window Windows already marked as not responding.
+fn answers(hwnd: HWND, wait_ms: u32) -> bool {
+    let mut result = 0usize;
+    // SAFETY: WM_NULL carries no pointers; `result` is a live local.
+    unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            wait_ms,
+            Some(&mut result),
+        )
+    }
+    .0 != 0
+}
+
+/// Why [`walk_window`] skipped or stopped a window: its app isn't
+/// answering. Callers skip the window as for any failed walk.
+#[derive(Debug)]
+pub struct NotResponding;
+
+impl std::fmt::Display for NotResponding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the window is not responding")
+    }
+}
+
+impl std::error::Error for NotResponding {}
+
+/// A UI Automation client with [`UIA_CONNECTION_TIMEOUT_MS`] and
+/// [`UIA_TRANSACTION_TIMEOUT_MS`] set, so a call into an app that has
+/// stopped responding fails instead of waiting for it. Joins this
+/// thread to the MTA, as `UIAutomation::new` does.
+///
+/// `uiautomation` creates the original client (`CUIAutomation`), which
+/// has no timeouts; this creates `CUIAutomation8`. Falls back to the
+/// original if that fails.
+pub(crate) fn new_automation() -> anyhow::Result<UIAutomation> {
+    match automation_with_timeouts(UIA_CONNECTION_TIMEOUT_MS, UIA_TRANSACTION_TIMEOUT_MS) {
+        Ok(automation) => Ok(automation),
+        Err(e) => {
+            tracing::warn!(error = ?e, "UI Automation client with timeouts unavailable");
+            UIAutomation::new().context("initializing UI Automation client")
+        }
+    }
+}
+
+fn automation_with_timeouts(
+    connection_ms: u32,
+    transaction_ms: u32,
+) -> uia_windows::core::Result<UIAutomation> {
+    use uia_windows::core::Interface as _;
+    use uia_windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    use uia_windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2};
+    // SAFETY: COM initialisation and creation of an in-process server;
+    // the setters run on the live interface just created.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let client: IUIAutomation2 = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        client.SetConnectionTimeout(connection_ms)?;
+        client.SetTransactionTimeout(transaction_ms)?;
+        Ok(UIAutomation::from(client.cast::<IUIAutomation>()?))
+    }
+}
+
+/// Set `automation`'s connection and transaction timeouts. Fails for a
+/// client not made by [`new_automation`].
+pub fn set_uia_timeouts(
+    automation: &UIAutomation,
+    connection_ms: u32,
+    transaction_ms: u32,
+) -> uia_windows::core::Result<()> {
+    use uia_windows::core::Interface as _;
+    use uia_windows::Win32::UI::Accessibility::IUIAutomation2;
+    let client: IUIAutomation2 = automation.as_ref().cast()?;
+    // SAFETY: plain setters on a live interface.
+    unsafe {
+        client.SetConnectionTimeout(connection_ms)?;
+        client.SetTransactionTimeout(transaction_ms)
     }
 }
 
@@ -1627,12 +1769,19 @@ pub(crate) fn walk_window(
         attempts = tracing::field::Empty,
         documents = tracing::field::Empty,
         empty_documents = tracing::field::Empty,
-        tree_cached = tracing::field::Empty
+        tree_cached = tracing::field::Empty,
+        not_responding = tracing::field::Empty
     )
     .entered();
     #[cfg(feature = "telemetry")]
     if let Some(exe) = window_exe_basename(hwnd) {
         tel_record!(walk, "process.executable.name", exe.as_str());
+    }
+    // An app that stopped responding: every call into it would wait for
+    // the UI Automation timeouts, and before them, until it answered.
+    if is_not_responding(hwnd) {
+        tel_record!(walk, "not_responding", true);
+        return Err(NotResponding.into());
     }
     let key = hwnd_to_key(hwnd);
     let skip_retry = is_browser && {
@@ -1655,6 +1804,12 @@ pub(crate) fn walk_window(
         let cached_tree = if is_browser {
             match fetch_browser_tree(automation, handle) {
                 Ok(root) => Some(root),
+                // Timed out and the window isn't answering: walking it
+                // node by node would wait for every call.
+                Err(e) if chain_has_timeout(&e) && !answers(hwnd, ANSWER_WAIT_MS) => {
+                    tel_record!(walk, "not_responding", true);
+                    return Err(e.context(NotResponding));
+                }
                 Err(e) => {
                     tracing::warn!(error = ?e,
                         "fetching the browser tree in one call failed; walking node by node");
@@ -1669,9 +1824,18 @@ pub(crate) fn walk_window(
             Some(root) => root,
             None => {
                 let _s = tel_span!("root").entered();
-                automation
-                    .element_from_handle_build_cache(handle, cache_request)
-                    .context("element_from_handle_build_cache failed")?
+                match automation.element_from_handle_build_cache(handle, cache_request) {
+                    Ok(root) => root,
+                    Err(e) if is_timeout(&e) && !answers(hwnd, ANSWER_WAIT_MS) => {
+                        tel_record!(walk, "not_responding", true);
+                        return Err(anyhow::Error::new(e).context(NotResponding));
+                    }
+                    Err(e) => {
+                        return Err(
+                            anyhow::Error::new(e).context("element_from_handle_build_cache failed")
+                        )
+                    }
+                }
             }
         };
 
@@ -1693,11 +1857,16 @@ pub(crate) fn walk_window(
                 cache_request,
                 desktop_condition,
                 &root,
+                hwnd,
                 &mut out,
                 &mut stats,
             );
         }
         drop(search);
+        if stats.stuck {
+            tel_record!(walk, "not_responding", true);
+            return Err(NotResponding.into());
+        }
         if !is_browser {
             break (out, stats, tree_cached);
         }
@@ -1797,6 +1966,10 @@ fn walk_recurse(
     out: &mut Vec<WalkRecord>,
     stats: &mut WalkStats,
 ) {
+    // One hop timed out: every later hop would wait as long.
+    if stats.stuck {
+        return;
+    }
     stats.visited += 1;
     if depth > stats.max_depth {
         stats.max_depth = depth;
@@ -1829,7 +2002,11 @@ fn walk_recurse(
     // element wasn't in the cache scope of the original
     // `element_from_handle_build_cache` call (cache scope is
     // per-element, not transitive across walker hops).
-    if let Ok(first) = walker.get_first_child_build_cache(el, cache_request) {
+    let first = walker.get_first_child_build_cache(el, cache_request);
+    if let Err(e) = &first {
+        stats.stuck |= is_timeout(e);
+    }
+    if let Ok(first) = first {
         let mut current = first;
         loop {
             walk_recurse(
@@ -1841,9 +2018,15 @@ fn walk_recurse(
                 out,
                 stats,
             );
+            if stats.stuck {
+                break;
+            }
             match walker.get_next_sibling_build_cache(&current, cache_request) {
                 Ok(next) => current = next,
-                Err(_) => break,
+                Err(e) => {
+                    stats.stuck |= is_timeout(&e);
+                    break;
+                }
             }
         }
     } else if is_document && is_on_screen(cached_bounds(el), stats.window_rect) {
@@ -1864,10 +2047,26 @@ fn fetch_browser_tree(automation: &UIAutomation, handle: Handle) -> anyhow::Resu
     req.set_tree_scope(uiautomation::types::TreeScope::Subtree)?;
     // Same view as the hop-by-hop walk's `get_control_view_walker`.
     req.set_tree_filter(automation.get_control_view_condition()?)?;
-    let _s = tel_span!("fetch_tree").entered();
-    automation
-        .element_from_handle_build_cache(handle, &req)
-        .context("fetching the browser tree")
+    // A longer limit for this one call; each client is used by one
+    // thread at a time, so nothing else sees it.
+    let longer = set_uia_timeouts(
+        automation,
+        UIA_CONNECTION_TIMEOUT_MS,
+        UIA_BROWSER_FETCH_TIMEOUT_MS,
+    )
+    .is_ok();
+    let fetched = {
+        let _s = tel_span!("fetch_tree").entered();
+        automation.element_from_handle_build_cache(handle, &req)
+    };
+    if longer {
+        let _ = set_uia_timeouts(
+            automation,
+            UIA_CONNECTION_TIMEOUT_MS,
+            UIA_TRANSACTION_TIMEOUT_MS,
+        );
+    }
+    fetched.context("fetching the browser tree")
 }
 
 /// [`walk_recurse`] over a tree fetched by [`fetch_browser_tree`]:
@@ -1933,6 +2132,7 @@ fn find_all_desktop(
     cache_request: &UICacheRequest,
     desktop_condition: &uiautomation::core::UICondition,
     root: &UIElement,
+    hwnd: HWND,
     out: &mut Vec<WalkRecord>,
     stats: &mut WalkStats,
 ) {
@@ -1952,6 +2152,12 @@ fn find_all_desktop(
                     out.push(record);
                 }
             }
+        }
+        // Timed out and the window isn't answering: the fallback would
+        // wait for every call too.
+        Err(e) if is_timeout(&e) && !answers(hwnd, ANSWER_WAIT_MS) => {
+            tracing::warn!(error = ?e, "find_all_build_cache timed out; the window is not responding");
+            stats.stuck = true;
         }
         Err(e) => {
             // `FindAll` over a busy subtree can time out, or fail
@@ -2540,6 +2746,99 @@ pub fn ensure_dpi_awareness() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- apps that stop responding --------------------------------------
+
+    #[test]
+    fn a_uia_timeout_is_found_under_context() {
+        let timeout = anyhow::Error::new(uiautomation::Error::new(UIA_E_TIMEOUT, ""))
+            .context("fetching the browser tree");
+        assert!(chain_has_timeout(&timeout));
+        // UIA_E_ELEMENTNOTAVAILABLE: a failure, but not a timeout.
+        let gone = anyhow::Error::new(uiautomation::Error::new(0x8004_0201_u32 as i32, ""))
+            .context("fetching the browser tree");
+        assert!(!chain_has_timeout(&gone));
+        assert!(!chain_has_timeout(&anyhow::anyhow!("not a UIA error")));
+    }
+
+    #[test]
+    fn jumpkeys_uia_client_takes_timeouts() {
+        let automation = new_automation().expect("UI Automation client");
+        assert!(set_uia_timeouts(&automation, 2_000, 5_000).is_ok());
+    }
+
+    /// A hidden window on its own thread, which handles messages if
+    /// `pump`, else blocks until the returned sender is used or dropped.
+    fn window_on_thread(
+        pump: bool,
+    ) -> (
+        HWND,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE,
+            WINDOW_EX_STYLE, WS_POPUP,
+        };
+        let (hwnd_tx, hwnd_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: a plain window created, used and destroyed on this
+            // thread.
+            unsafe {
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    10,
+                    10,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .expect("test window");
+                hwnd_tx.send(hwnd.0 as usize).expect("send hwnd");
+                if pump {
+                    let mut msg = MSG::default();
+                    while stop_rx.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&msg);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                } else {
+                    let _ = stop_rx.recv();
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+        let hwnd = HWND(hwnd_rx.recv().expect("hwnd") as *mut core::ffi::c_void);
+        (hwnd, stop_tx, thread)
+    }
+
+    #[test]
+    fn a_window_handling_messages_answers() {
+        let (hwnd, stop, thread) = window_on_thread(true);
+        assert!(answers(hwnd, 1_000));
+        assert!(!is_not_responding(hwnd));
+        drop(stop);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_window_whose_thread_is_blocked_does_not_answer() {
+        let (hwnd, stop, thread) = window_on_thread(false);
+        let started = Instant::now();
+        assert!(!answers(hwnd, 50));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(stop);
+        thread.join().unwrap();
+    }
 
     // ---- empty first press (#53) ---------------------------------------
 
