@@ -14,6 +14,38 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-13: DPI manifest and overlay baseline (roadmap step 7a, PR 1)
+
+A: `main` `3a49e8a` (`target/ab/scroll-keys.exe`). B: `feat/step7a-dpi`
+(embedded Per-Monitor-V2 manifest, startup awareness check, `overlay_px`
+and `retype` telemetry). Release + telemetry, Balanced plan, everyday
+jumpkey closed. Runs: `20261213-130546-step7a-pr1-baseline`
+(`--preset baseline`, A/B blocks of 5), `20261213-135033-step7a-pr1-allwin`
+(dense-list + explorer-folder, `all_windows`, 20 presses), checks
+`20261213-135505-check-step7a-pr1` and `20261213-140144-check-step7a-main-retype`.
+
+- **DPI awareness:** B's session record says `per_monitor_v2` from the
+  manifest (the string is in B's exe, not A's).
+- **hotkey → visible (active window), 30 rows:** no meaningful change.
+  B faster in 11 of 30 rows; 27 of 30 within max(3 %, 2 ms). The three
+  outside it are cache-hit rows at ~25–40 ms: `edge-dense-list`
+  repeat-press +3.7 ms is a mixed row (18 of 30 hits each; B's hits are
+  2 ms *faster*, the median just lands differently); `tabs` repeat-press
+  +2.0 ms and `nested-menu` switch 2000 ms +3.2 ms are p50 only, p95
+  equal or better. Nothing in the change runs per press, so read as noise.
+- **all_windows:** dense-list 286.4 → 284.0, explorer-folder 272.4 → 274.8.
+- **Other:** 0 timeouts; Esc → hidden 1.24 / 1.26; jumpkey CPU per press
+  24.3 / 24.5 ms; private bytes after start 80.4 / 80.3 MB.
+- **Live check (B):** all 21 cases 10/10.
+- **The cost step 7a targets** (B's telemetry, check run):
+  - `overlay_px` = 17 992 800 on every pick (8330 × 2160, the whole
+    virtual desktop) → a 72 MB buffer.
+  - `retype` (one keystroke's redraw): p50 12.0 ms, p95 15.1 ms (n = 90).
+    First-frame `render`: p50 8.7 ms on both builds.
+  - `cargo bench --features bench -- frame` (300-row list after one key,
+    clear + draw + `UpdateLayeredWindow`): 8.1 ms at 8330 × 2160 vs
+    2.0 ms at the primary monitor's 3440 × 1440.
+
 ## 2026-12-13: admin-window hand test (roadmap step 6, PR 4b and 5)
 
 By hand, by the owner, on the PR5 build with the review fixes

@@ -47,10 +47,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    MDT_EFFECTIVE_DPI,
-};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClassInfoExW, GetSystemMetrics, LoadCursorW,
@@ -1654,6 +1651,9 @@ impl PickOverlay {
         }
         let surface = self.surface.as_mut().expect("just created");
         let state = unsafe { surface.prepare(hints, style)? };
+        // Pixels this pick's overlay clears and hands to Windows on every
+        // frame (#12).
+        crate::tel_record_current!("overlay_px", surface.width as u64 * surface.height as u64);
         let state = self.state.insert(state);
         unsafe {
             {
@@ -1694,6 +1694,7 @@ impl PickOverlay {
         };
         if state.typed != typed {
             state.typed = typed.to_owned();
+            let _s = crate::tel_span!("retype").entered();
             unsafe { surface.render(state) };
         }
     }
@@ -1737,12 +1738,8 @@ struct PersistentOverlay {
 
 impl PersistentOverlay {
     unsafe fn new() -> Result<Self> {
-        // Best-effort: tag the process as PerMonitorV2 DPI-aware so
-        // source pixel coords line up with our overlay coords on
-        // high-DPI displays. Safe to call repeatedly; ignore "already
-        // set" / older-OS errors.
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
+        // DPI awareness is the process's, set at startup
+        // (`crate::windows::ensure_dpi_awareness`).
         let hinstance: HINSTANCE = GetModuleHandleW(PCWSTR::null())?.into();
         ensure_class_registered(hinstance)?;
 
@@ -2413,8 +2410,9 @@ unsafe fn blit_sprite(bits: *mut u8, dib_w: i32, dib_h: i32, sprite: &Sprite, x0
 
 /// Benchmark-only access to the overlay's private layout and drawing
 /// code. Compiled only with the `bench` cargo feature; not part of the
-/// public API. Everything here draws into an in-memory DIB — no HWND,
-/// no `UpdateLayeredWindow` — so timings reflect our code, not DWM.
+/// public API. Most of it draws into an in-memory DIB, so timings
+/// reflect our code; [`Presenter`] adds the `UpdateLayeredWindow`
+/// hand-off, for whole-frame timings (#12).
 #[cfg(feature = "bench")]
 #[doc(hidden)]
 pub mod bench {
@@ -2426,9 +2424,7 @@ pub mod bench {
     /// Must run before any DPI or geometry query, or the first queries
     /// see virtualised 96-DPI values.
     fn ensure_dpi_aware() {
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
+        crate::windows::ensure_dpi_awareness();
     }
 
     /// Primary monitor DPI scale (1.0 = 96 DPI), measured DPI-aware.
@@ -2520,6 +2516,71 @@ pub mod bench {
     /// can't discard the work.
     pub fn lay_out_only(hints: &[Hint], style: &HintStyle) -> usize {
         lay_out_estimated(hints, style, 0, 0).len()
+    }
+
+    /// Size of the virtual desktop (every monitor's bounding box), the
+    /// size of today's single overlay window.
+    pub fn virtual_size() -> (i32, i32) {
+        ensure_dpi_aware();
+        let (_, _, w, h) = unsafe { virtual_screen_rect() };
+        (w, h)
+    }
+
+    /// A hidden overlay-style layered window to hand frames to, as the
+    /// real overlay does on every render and keystroke.
+    pub struct Presenter {
+        hwnd: HWND,
+    }
+
+    impl Presenter {
+        /// A hidden layered window `width` × `height` at the origin.
+        pub fn new(width: i32, height: i32) -> Self {
+            ensure_dpi_aware();
+            let hwnd = unsafe {
+                let hinstance: HINSTANCE = GetModuleHandleW(PCWSTR::null())
+                    .expect("module handle")
+                    .into();
+                ensure_class_registered(hinstance).expect("overlay class");
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    CLASS_NAME,
+                    WINDOW_TITLE,
+                    WS_POPUP,
+                    0,
+                    0,
+                    width,
+                    height,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                )
+                .expect("bench overlay window")
+            };
+            Self { hwnd }
+        }
+
+        /// One whole frame as `render_to_dib` does it: clear, draw, and
+        /// hand the surface to DWM.
+        pub fn frame(&self, prepared: &Prepared, surface: &mut Surface) {
+            unsafe {
+                prepared.0.render_to_dib(
+                    self.hwnd,
+                    surface.mem_dc,
+                    surface.bits,
+                    surface.width,
+                    surface.height,
+                )
+            }
+        }
+    }
+
+    impl Drop for Presenter {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+            }
+        }
     }
 
     /// Off-screen BGRA surface standing in for the overlay DIB.

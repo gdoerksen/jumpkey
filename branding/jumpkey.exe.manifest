@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Embedded into jumpkey.exe by build.rs (MSVC linker, /MANIFESTINPUT).
+
+  Declares Per-Monitor-V2 DPI awareness from process start (review #28):
+  UI Automation rectangles and the overlay then share physical pixels on
+  every monitor. Setting it at runtime instead fails once any window
+  exists, and jumpkey creates its IPC window first.
+
+  Deliberately nothing else: no Common Controls v6 dependency (that would
+  restyle the Settings window) and no supportedOS list.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>

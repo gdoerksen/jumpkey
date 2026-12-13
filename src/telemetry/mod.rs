@@ -68,6 +68,8 @@ pub struct SessionInfo {
     pub cache_ttl_ms: u64,
     /// `scope.max_elements`.
     pub max_elements: usize,
+    /// The process's DPI awareness at startup (`per_monitor_v2`, …).
+    pub dpi_awareness: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -391,6 +393,7 @@ mod schema_tests {
             if element {
                 crate::tel_event!("labels_ready");
             }
+            crate::tel_record_current!("overlay_px", 8_330u64 * 2_160);
             {
                 let _s = crate::tel_span!("render").entered();
             }

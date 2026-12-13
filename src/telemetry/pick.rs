@@ -104,6 +104,7 @@ impl PickTrace {
             reply_us = Empty,
             hook_install_us = Empty,
             overlay_activated = Empty,
+            overlay_px = Empty,
             researches = Empty,
             hotkey_source,
             queue_ms,
