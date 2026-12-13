@@ -40,11 +40,9 @@ worse, shows up as `CHANGED`:
 - `expected-main.json`: today's build (measured 2026-11-22, 10 of 10
   repetitions each way; updated 2026-12-12 for roadmap step 6 PR 2,
   where a hotkey closes the pick instead of queueing, so `toggle`,
-  `toggle-during-search` and `rapid-x3` pass). The overlay takes focus,
-  so `focus-kept` fails. `menu-win32` fails worse
-  than expected: with a Win32 popup menu open the overlay shows but
-  can't take focus, so Esc goes to the menu and the labels stay up
-  (only the wheel closes them).
+  `toggle-during-search` and `rapid-x3` pass; and for PR 4a, where
+  keys come from the keyboard hook, so `menu-win32` passes: Esc reaches
+  jumpkey even while a Win32 popup menu is open). The overlay still
+  takes focus, so `focus-kept` fails.
 
-Roadmap step 6 PR 4 (no-activate overlay) flips `focus-kept` and
-`menu-win32`.
+Roadmap step 6 PR 4b (no-activate overlay) flips `focus-kept`.

@@ -1,0 +1,345 @@
+//! A pick on the input thread (roadmap step 6, PR 4a): the keyboard
+//! hook decides with [`PickFilter`] which keys the pick takes, and posts
+//! what the main thread needs to hear: label keys, jumpkey's hotkeys,
+//! and the click, wheel, foreground change or lock that cancel a pick.
+//!
+//! The main thread sets the [`Phase`] (searching → labels showing)
+//! through an atomic before it shows the labels, so no key typed after
+//! they appear can reach the app.
+//!
+//! **Watchdog:** if the main thread hasn't taken what was posted for
+//! [`STALL`], the hook stops taking keys (only releases of keys already
+//! taken) and posts a `Stalled` cancel, so a hung main thread never
+//! leaves the keyboard dead.
+
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostThreadMessageW, KBDLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+};
+
+use super::{held_mods, same_top_level, send_masked_alt_release, Link};
+use crate::app::keys::{Emit, Hotkey, Phase, PickFilter};
+use crate::app::{CancelBy, PickKey, PickModifier};
+use crate::input::{Key, KeyTracker, NamedKey};
+use crate::scroll::{Chords, Verdict};
+use crate::windows::keyboard_layout::{is_key_down, key_chars, key_from_ll};
+
+/// How long posted input may wait for the main thread before the hook
+/// gives the keyboard back.
+pub const STALL: Duration = Duration::from_secs(2);
+
+/// `WM_MOUSEHWHEEL` (not re-exported by every `windows` version).
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+
+/// What starting a pick's input needs from the caller.
+#[derive(Debug, Clone, Copy)]
+pub struct PickConfig {
+    /// jumpkey's hotkeys, matched in the hook.
+    pub chords: Chords,
+    /// Thread to wake when events are queued (jumpkey's main thread).
+    pub main_thread_id: u32,
+    /// Thread message posted to `main_thread_id` with each event
+    /// (`wParam`/`lParam` 0). Drain with [`PickHook::drain`].
+    pub wake_message: u32,
+    /// The window in front when the pick started: another top-level
+    /// window coming to the front cancels the pick.
+    pub foreground: HWND,
+}
+
+/// What the hook tells the main thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickEvent {
+    /// A key for the pick (Esc while searching, any key while labels
+    /// show), with the Ctrl / Shift pressed since the hotkey.
+    Key {
+        /// The key.
+        key: PickKey,
+        /// Its modifier.
+        modifier: PickModifier,
+    },
+    /// One of jumpkey's hotkeys.
+    Hotkey(Hotkey),
+    /// Something that closes the pick.
+    Cancel(CancelBy),
+}
+
+/// A pick's input, from [`super::InputThread::enter_pick`]. Dropping it
+/// ends the pick's input; the hooks stay until the keys the pick took
+/// are released (at most 2 s), so the app never sees half a key.
+pub struct PickHook {
+    pub(super) link: Link,
+    pub(super) mode: u64,
+    pub(super) phase: Arc<AtomicU8>,
+    pub(super) events: Receiver<PickEvent>,
+    pub(super) posted: Arc<AtomicU64>,
+    pub(super) taken: Arc<AtomicU64>,
+    pub(super) install_us: u64,
+}
+
+impl PickHook {
+    /// Searching or labels showing. Set [`Phase::Picking`] **before**
+    /// showing the labels.
+    pub fn set_phase(&self, phase: Phase) {
+        self.phase.store(phase_code(phase), Ordering::Release);
+    }
+
+    /// Events posted since the last call, in order. Also tells the
+    /// watchdog the main thread is alive.
+    pub fn drain(&self) -> Vec<PickEvent> {
+        let posted = self.posted.load(Ordering::Acquire);
+        let events = self.events.try_iter().collect();
+        self.taken.store(posted, Ordering::Release);
+        events
+    }
+
+    /// How long entering took on the input thread (telemetry
+    /// `hook_install_us`).
+    pub fn install_us(&self) -> u64 {
+        self.install_us
+    }
+}
+
+impl Drop for PickHook {
+    fn drop(&mut self) {
+        self.link.leave(self.mode);
+    }
+}
+
+fn phase_code(p: Phase) -> u8 {
+    match p {
+        Phase::Searching => 0,
+        Phase::Picking => 1,
+    }
+}
+
+/// What the input thread needs to build a [`PickState`].
+pub(super) struct Setup {
+    pub(super) chords: Chords,
+    pub(super) out: Sender<PickEvent>,
+    pub(super) main_tid: u32,
+    pub(super) wake: u32,
+    pub(super) foreground: isize,
+    pub(super) phase: Arc<AtomicU8>,
+    pub(super) posted: Arc<AtomicU64>,
+    pub(super) taken: Arc<AtomicU64>,
+}
+
+impl Setup {
+    /// Build the pick from the keys held right now. Called after the
+    /// hooks are in and before the thread pumps again (see
+    /// `scroll::Setup::into_state`).
+    pub(super) fn into_state(self) -> PickState {
+        let held = held_mods();
+        let mut tracker = KeyTracker::new();
+        let mut filter = PickFilter::new(self.chords, held);
+        for (on, key) in [
+            (held.shift, NamedKey::Shift),
+            (held.ctrl, NamedKey::Ctrl),
+            (held.alt, NamedKey::Alt),
+            (held.meta, NamedKey::Meta),
+        ] {
+            if on {
+                tracker.track(Key::Named(key), true);
+            }
+        }
+        // A hotkey's own key, if still down: its repeats and release are
+        // taken instead of closing the pick or reaching the app.
+        let chords = self.chords;
+        for chord in [
+            chords.pick_element,
+            chords.pick_window,
+            chords.scroll,
+            chords.open_settings,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if is_key_down(chord.key) {
+                tracker.track(chord.key, true);
+                filter.seed_held_key(chord.key);
+            }
+        }
+        PickState {
+            filter,
+            tracker,
+            out: self.out,
+            main_tid: self.main_tid,
+            wake: self.wake,
+            foreground: self.foreground,
+            phase: self.phase,
+            posted: self.posted,
+            taken: self.taken,
+            sent: 0,
+            waiting_since: None,
+            ended: false,
+        }
+    }
+}
+
+/// A running (or ending) pick, owned by the input thread.
+pub(super) struct PickState {
+    filter: PickFilter,
+    tracker: KeyTracker,
+    out: Sender<PickEvent>,
+    main_tid: u32,
+    wake: u32,
+    foreground: isize,
+    phase: Arc<AtomicU8>,
+    posted: Arc<AtomicU64>,
+    taken: Arc<AtomicU64>,
+    /// Events posted so far.
+    sent: u64,
+    /// When the oldest event the main thread hasn't taken was posted.
+    waiting_since: Option<Instant>,
+    /// The pick is over (left, or stalled): only releases of taken keys
+    /// still matter.
+    ended: bool,
+}
+
+impl PickState {
+    fn phase(&self) -> Phase {
+        match self.phase.load(Ordering::Acquire) {
+            1 => Phase::Picking,
+            _ => Phase::Searching,
+        }
+    }
+
+    fn post(&mut self, e: PickEvent) {
+        if self.ended || self.out.send(e).is_err() {
+            return;
+        }
+        if self.taken.load(Ordering::Acquire) == self.sent {
+            self.waiting_since = Some(Instant::now());
+        }
+        self.sent += 1;
+        self.posted.store(self.sent, Ordering::Release);
+        // SAFETY: a message with no pointers in it.
+        unsafe {
+            let _ = PostThreadMessageW(self.main_tid, self.wake, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// The main thread has sat on posted input for too long: give the
+    /// keyboard back and tell it (whenever it wakes) the pick is over.
+    fn check_stall(&mut self) {
+        if self.ended {
+            return;
+        }
+        if self.taken.load(Ordering::Acquire) == self.sent {
+            self.waiting_since = None;
+            return;
+        }
+        if self.waiting_since.is_some_and(|t| t.elapsed() >= STALL) {
+            tracing::warn!("main thread stalled; the pick lets keys through");
+            self.post(PickEvent::Cancel(CancelBy::Stalled));
+            self.end();
+        }
+    }
+
+    /// The pick is over. Returns whether the hooks can go now (no taken
+    /// key is still down).
+    pub(super) fn end(&mut self) -> bool {
+        self.ended = true;
+        self.filter.exit();
+        !self.filter.holding()
+    }
+
+    /// True once ended and every taken key is up.
+    pub(super) fn drained(&self) -> bool {
+        self.ended && !self.filter.holding()
+    }
+
+    /// A key event (not jumpkey's own). `true` = swallow it.
+    pub(super) fn on_key(&mut self, info: &KBDLLHOOKSTRUCT) -> bool {
+        self.check_stall();
+        let (key, down) = key_from_ll(info);
+        // Releases the hook missed (see `PickFilter::reconcile`). The real
+        // key state shows the moment before this event.
+        let missed: Vec<Key> = self
+            .tracker
+            .held_keys()
+            .filter(|&k| !really_down(k))
+            .collect();
+        for k in missed {
+            self.tracker.track(k, false);
+        }
+        self.filter.reconcile(really_down);
+        let ev = self.tracker.track(key, down);
+        let (verdict, emit) = self.filter.on_key(ev, self.phase());
+        match emit {
+            Some(Emit::Key(modifier)) => {
+                let key = pick_key(info);
+                self.post(PickEvent::Key { key, modifier });
+            }
+            Some(Emit::Hotkey(h)) => self.post(PickEvent::Hotkey(h)),
+            Some(Emit::MaskAlt) => {
+                send_masked_alt_release(info);
+                return true;
+            }
+            None => {}
+        }
+        verdict == Verdict::Swallow
+    }
+
+    /// A mouse event (not jumpkey's own). Never swallowed.
+    pub(super) fn on_mouse(&mut self, msg: u32) {
+        match msg {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                // The click still reaches the app.
+                self.post(PickEvent::Cancel(CancelBy::Click));
+            }
+            // The page scrolls under the labels: they'd point at the wrong
+            // places.
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => self.post(PickEvent::Cancel(CancelBy::Wheel)),
+            _ => {}
+        }
+    }
+
+    /// `hwnd` came to the front (jumpkey's own windows don't report).
+    pub(super) fn on_foreground(&mut self, hwnd: HWND) {
+        if !same_top_level(hwnd, self.foreground) {
+            self.post(PickEvent::Cancel(CancelBy::FocusLost));
+        }
+    }
+
+    pub(super) fn on_lock(&mut self) {
+        self.post(PickEvent::Cancel(CancelBy::Lock));
+    }
+}
+
+/// Whether `key` is down right now (`GetAsyncKeyState`). Modifiers
+/// count either side.
+fn really_down(key: Key) -> bool {
+    let vk = |v: VIRTUAL_KEY| unsafe { GetAsyncKeyState(v.0 as i32) } < 0;
+    match key {
+        Key::Named(NamedKey::Shift) => vk(VK_SHIFT),
+        Key::Named(NamedKey::Ctrl) => vk(VK_CONTROL),
+        Key::Named(NamedKey::Alt) => vk(VK_MENU),
+        Key::Named(NamedKey::Meta) => vk(VK_LWIN) || vk(VK_RWIN),
+        other => is_key_down(other),
+    }
+}
+
+/// The pick key a hooked key event stands for: Esc, Backspace, or the
+/// characters it types on the active layout and on QWERTY (the matcher
+/// decides which one counts).
+fn pick_key(info: &KBDLLHOOKSTRUCT) -> PickKey {
+    if info.vkCode == VK_ESCAPE.0 as u32 {
+        PickKey::Esc
+    } else if info.vkCode == VK_BACK.0 as u32 {
+        PickKey::Backspace
+    } else {
+        let (os, qwerty) = key_chars(info.vkCode, info.scanCode);
+        PickKey::Char { os, qwerty }
+    }
+}

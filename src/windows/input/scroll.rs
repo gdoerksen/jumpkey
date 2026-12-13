@@ -21,26 +21,18 @@ use std::sync::Arc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LSHIFT,
-    VK_LWIN, VK_MENU, VK_RCONTROL, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_LCONTROL, VK_LSHIFT, VK_RCONTROL, VK_RSHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, PostThreadMessageW, GA_ROOT, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLMHF_INJECTED,
-    MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+    PostThreadMessageW, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MSLLHOOKSTRUCT, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
 };
 
-use super::Link;
-use crate::input::{Key, KeyEvent, KeyTracker, Mods, NamedKey};
+use super::{held_mods, same_top_level, send_masked_alt_release, Link};
+use crate::input::{Key, KeyEvent, KeyTracker, NamedKey};
 use crate::scroll::{Area, Chords, Effect, ExitReason, ScrollMode, Verdict};
 use crate::windows::keyboard_layout::{is_key_down, key_from_ll};
 use crate::windows::scroll::engine::{RealMods, MOD_LCTRL, MOD_LSHIFT, MOD_RCTRL, MOD_RSHIFT};
-use crate::windows::JUMPKEY_INPUT_TAG;
-
-/// An unassigned virtual key, injected between a lone Alt's press and
-/// release so the app sees Alt+key instead of an Alt tap (which would
-/// open its menu bar). AutoHotkey's "menu mask key" uses the same one.
-const VK_MASK: u16 = 0xE8;
 
 /// What starting a session needs from the caller.
 #[derive(Debug, Clone, Copy)]
@@ -114,18 +106,6 @@ impl ScrollHook {
 impl Drop for ScrollHook {
     fn drop(&mut self) {
         self.link.leave(self.mode);
-    }
-}
-
-/// Modifiers really held right now (`GetAsyncKeyState`), to seed the
-/// session: the hotkey's own Ctrl+Alt are usually still down.
-fn held_mods() -> Mods {
-    let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
-    Mods {
-        shift: down(VK_SHIFT),
-        ctrl: down(VK_CONTROL),
-        alt: down(VK_MENU),
-        meta: down(VK_LWIN) || down(VK_RWIN),
     }
 }
 
@@ -281,53 +261,5 @@ impl ScrollState {
             tracing::debug!("scroll: another window came to the foreground");
             self.exit(ExitReason::Foreground);
         }
-    }
-}
-
-/// True when `hwnd` is `target` or one of its child windows. Chromium
-/// raises `EVENT_SYSTEM_FOREGROUND` for its page child window
-/// (`Chrome_RenderWidgetHostHWND`) when a ScrollPattern jump runs; that
-/// isn't the user switching windows (found in the live test).
-fn same_top_level(hwnd: HWND, target: isize) -> bool {
-    if hwnd.0 as isize == target {
-        return true;
-    }
-    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    !root.0.is_null() && root.0 as isize == target
-}
-
-/// One tagged keyboard event.
-fn tagged_key(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                wScan: scan,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: JUMPKEY_INPUT_TAG,
-            },
-        },
-    }
-}
-
-/// Replace a lone Alt release with mask-key press + release + the same
-/// Alt release, all tagged and in one batch so their order is fixed. The
-/// app sees Alt+mask (no menu bar); the real release is swallowed by the
-/// caller.
-fn send_masked_alt_release(info: &KBDLLHOOKSTRUCT) {
-    let mut alt_flags = KEYEVENTF_KEYUP;
-    if info.flags.0 & LLKHF_EXTENDED.0 != 0 {
-        alt_flags |= KEYEVENTF_EXTENDEDKEY;
-    }
-    let inputs = [
-        tagged_key(VK_MASK, 0, KEYBD_EVENT_FLAGS(0)),
-        tagged_key(VK_MASK, 0, KEYEVENTF_KEYUP),
-        tagged_key(info.vkCode as u16, info.scanCode as u16, alt_flags),
-    ];
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent as usize != inputs.len() {
-        tracing::debug!(sent, "masked Alt release partly sent");
     }
 }

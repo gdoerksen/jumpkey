@@ -96,6 +96,9 @@ pub enum CancelBy {
     OtherHotkey,
     /// jumpkey is exiting.
     Quit,
+    /// The main thread didn't take input for 2 s, so the keyboard hook
+    /// let keys through and the pick closed.
+    Stalled,
 }
 
 impl CancelBy {
@@ -110,6 +113,7 @@ impl CancelBy {
             Self::Hotkey => "hotkey",
             Self::OtherHotkey => "other_hotkey",
             Self::Quit => "quit",
+            Self::Stalled => "stalled",
         }
     }
 }

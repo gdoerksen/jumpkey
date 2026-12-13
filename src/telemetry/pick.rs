@@ -102,6 +102,7 @@ impl PickTrace {
             from_cache = Empty,
             search_queue_us = Empty,
             reply_us = Empty,
+            hook_install_us = Empty,
             hotkey_source,
             queue_ms,
             since_foreground_change_ms = since_fg,
@@ -138,6 +139,12 @@ impl PickTrace {
     pub fn search_timing(&self, queue_us: u64, reply_us: u64) {
         self.span.record("search_queue_us", queue_us);
         self.span.record("reply_us", reply_us);
+    }
+
+    /// Record how long installing the pick's keyboard and mouse hooks
+    /// took on the input thread.
+    pub fn hook_installed(&self, micros: u64) {
+        self.span.record("hook_install_us", micros);
     }
 
     /// Record how the pick ended. The record is written once every

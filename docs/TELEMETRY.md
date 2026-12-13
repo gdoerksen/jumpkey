@@ -93,12 +93,13 @@ keys. The worker's spans are in the same record, with their own
 | `scope` | Scope mode at the time. |
 | `count` | Hints shown. |
 | `outcome` | `picked`, `cancelled`, `empty` (nothing to show), `error` (the search or the overlay failed), or `interrupted` (jumpkey exited while the action ran). |
-| `cancel_by` | Only when `outcome` is `cancelled`: how the pick was closed, while searching or while the labels showed. `esc`: Esc pressed. `click`: focus moved away within 1 s of a mouse button press (a click outside the badges). `focus_lost`: focus moved away with no recent click (Alt+Tab, the Windows key, another window taking focus). `wheel`: the mouse wheel was turned. `hotkey`: the same picker's hotkey again. `other_hotkey`: another of jumpkey's hotkeys (the other picker, scroll mode, Settings), which then runs. `quit`: jumpkey exited. |
+| `cancel_by` | Only when `outcome` is `cancelled`: how the pick was closed, while searching or while the labels showed. `esc`: Esc pressed. `click`: a mouse button was pressed (the click still reaches the app). `focus_lost`: another window came to the front (Alt+Tab, the Windows key, another window taking focus). `wheel`: the mouse wheel was turned. `lock`: the session locked or the desktop switched. `hotkey`: the same picker's hotkey again. `other_hotkey`: another of jumpkey's hotkeys (the other picker, scroll mode, Settings), which then runs. `stalled`: jumpkey's main thread didn't take input for 2 s, so the keyboard hook gave the keys back. `quit`: jumpkey exited. Keys, clicks, the wheel and window changes come from the input thread's hooks. |
 | `modifier` | Modifier on the completing keystroke: `none`, `ctrl`, `shift` (element picker). |
 | `keystrokes`, `backspaces` | Characters typed and backspaces pressed in the overlay. |
 | `from_cache` | The search was served from the element cache. |
 | `search_queue_us` | How long the search waited for the worker (it runs one job at a time; a cancelled pick's search still finishes first). Element picker only, when the search finished. |
 | `reply_us` | How long the search's result waited for the main loop. |
+| `hook_install_us` | Time to start the pick's input on the input thread: install the keyboard and mouse hooks and the WinEvents, and read the held keys. |
 | `hotkey_source` | `message`: `WM_HOTKEY` was seen by the main loop and `queue_ms` / the `hotkey` milestone are exact. `dispatch`: the pick started some other way (a pick hotkey pressed in scroll mode), so the `hotkey` milestone is when it was handled. |
 | `queue_ms` | How long `WM_HOTKEY` waited in the queue before the main loop got it. |
 | `since_foreground_change_ms` | Time since a different window last came to the front. Focus returning to the same window (e.g. when the overlay closes) doesn't count as a change. Absent until the first change after startup. |
