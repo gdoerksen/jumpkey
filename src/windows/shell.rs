@@ -1067,7 +1067,8 @@ impl Ports<Handles> for Shell {
                     }),
                 }
             }
-            Effect::SetTyped { typed, .. } => {
+            Effect::SetTyped { req, typed } => {
+                let _e = self.traces.get(&req).map(PickTrace::enter);
                 self.overlay.set_typed(&typed);
                 None
             }

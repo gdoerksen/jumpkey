@@ -1,15 +1,17 @@
 //! Overlay layout + drawing benchmarks.
 //!
-//! Run with `cargo bench --features bench`. Everything draws into an
-//! in-memory DIB on the primary monitor's geometry — DWM and the
-//! `UpdateLayeredWindow` hand-off are not measured. Absolute numbers
-//! depend on the machine's primary monitor (size + DPI); compare
-//! variants on the same machine only.
+//! Run with `cargo bench --features bench`. Most groups draw into an
+//! in-memory DIB on the primary monitor's geometry, leaving out DWM and
+//! the `UpdateLayeredWindow` hand-off. `frame` is the exception: the
+//! whole per-keystroke cost (clear, draw, hand-off) at the size of one
+//! monitor and of the whole virtual desktop (#12). Absolute numbers
+//! depend on the machine's monitors (size + DPI); compare variants on
+//! the same machine only.
 
 #[cfg(windows)]
 mod benches {
     use criterion::{black_box, BenchmarkId, Criterion};
-    use jumpkey::windows::overlay::bench::{self, Prepared, Surface};
+    use jumpkey::windows::overlay::bench::{self, Prepared, Presenter, Surface};
     use jumpkey::windows::overlay::{BadgeShape, Hint, HintStyle};
 
     const COUNTS: [usize; 3] = [50, 300, 800];
@@ -122,6 +124,29 @@ placement mix [below, above, slid, side, no-tail] / sprites:"
         }
         g.finish();
     }
+
+    /// A whole keystroke frame (clear + draw + `UpdateLayeredWindow`) for
+    /// a 300-row list after one key, on a surface the size of the
+    /// primary monitor (what per-monitor overlays draw) and of the whole
+    /// virtual desktop (what today's single overlay draws).
+    pub fn frame(c: &mut Criterion) {
+        let (_, style) = styles().remove(1); // callout, the default
+        let mut prepared = Prepared::new(bench::dense_list_hints(300), style);
+        let prefix = prepared.common_prefix();
+        prepared.set_typed(&prefix);
+        let mut g = c.benchmark_group("frame");
+        for (name, (w, h)) in [
+            ("monitor", bench::primary_size()),
+            ("virtual_desktop", bench::virtual_size()),
+        ] {
+            let mut surface = Surface::new(w, h);
+            let presenter = Presenter::new(w, h);
+            g.bench_function(format!("{name}/{w}x{h}"), |b| {
+                b.iter(|| presenter.frame(&prepared, &mut surface))
+            });
+        }
+        g.finish();
+    }
 }
 
 #[cfg(windows)]
@@ -131,7 +156,8 @@ criterion::criterion_group!(
     benches::lay_out,
     benches::prepare,
     benches::clear,
-    benches::draw
+    benches::draw,
+    benches::frame
 );
 #[cfg(windows)]
 criterion::criterion_main!(overlay);

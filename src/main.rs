@@ -180,6 +180,11 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
         DispatchMessageW, GetMessageW, PostQuitMessage, TranslateMessage, MSG,
     };
 
+    // Before any window exists (review #28); the manifest normally did
+    // it already.
+    #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
+    let dpi_awareness = jumpkey::windows::ensure_dpi_awareness();
+
     // Refuse to start a second copy in the same session — two instances
     // would race for the same global hotkeys and double-stack tray icons.
     let _instance = match InstanceGuard::acquire()? {
@@ -268,6 +273,7 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
         caching: config.performance.enable_caching,
         cache_ttl_ms: config.performance.cache_ttl_ms,
         max_elements: config.scope.max_elements,
+        dpi_awareness: dpi_awareness.to_string(),
     });
 
     let _prewarm =

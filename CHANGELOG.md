@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **jumpkey declares per-monitor DPI awareness in its manifest.** It used to ask for it at runtime, after its first windows already existed, where Windows can refuse. Labels and UI Automation now agree on pixel positions on every monitor from the start.
 - **Picking no longer takes focus from the app you're using.** The hint overlay used to take keyboard focus, which closed open menus, dropdowns and suggestion lists, and left the app looking inactive. Now the app keeps focus: menus stay open while labels show and after you pick or press Esc, and jumpkey reads the keys you type through a keyboard hook while the labels are up. Clicks on the overlay go through to the app (and close the labels). Shortcuts with Alt or Win (Alt+Tab, Win+D) still work and close the labels.
     - Keys you type while jumpkey is still searching reach the app as before; only Esc and jumpkey's own hotkeys are taken.
     - Releasing a key jumpkey took doesn't reach the app either, so nothing sees half a keystroke.

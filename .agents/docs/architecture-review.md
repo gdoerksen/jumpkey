@@ -971,7 +971,7 @@ took, so you can see when the fallback click is used.
 
 ## 28. DPI awareness is set after windows already exist (hypothesis)
 
-> **Status (2026-11-21):** open, unverified. The owner's 144-dpi 4K monitor makes it checkable.
+> **Status (2026-12-13):** fixed in step 7a PR 1: an embedded manifest declares Per-Monitor-V2 from process start, `ensure_dpi_awareness` checks it first thing in `run_windows` (and sets it at runtime for a build without the manifest), and the session record's `dpi_awareness` reads `per_monitor_v2`. The two late runtime calls are gone. Still to do by hand on the 4K: labels at its far bottom-right, and an old DPI-unaware app there.
 
 The process asks for Per-Monitor-V2 DPI awareness at runtime in
 `WindowsBackend::with_shared_cache` (`mod.rs:279`) and again in the overlay,
