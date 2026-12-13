@@ -12,6 +12,7 @@
 //!   references, pick context, outcomes).
 //! - [`anchor`]: where the shortest labels radiate from.
 //! - [`hints`]: what the overlay draws, and the modifier the user held.
+//! - [`layout`]: where each label's badge goes, monitor by monitor.
 //! - [`pick`]: the label matcher the overlay runs on each key.
 //! - [`keys`]: which keys a pick takes from the keyboard hook.
 //! - [`machine`]: the pick flow as a state machine. It turns hotkeys,
@@ -31,6 +32,7 @@ pub mod anchor;
 pub mod driver;
 pub mod hints;
 pub mod keys;
+pub mod layout;
 pub mod machine;
 pub mod pick;
 #[cfg(test)]

@@ -974,7 +974,7 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
 
     create_label(hwnd, hinstance, "Element badge shape:", RIGHT_LABEL_X, y);
     let initial_shape = overlay::BadgeShape::from_config(&initial.colors.element.shape)
-        .unwrap_or(overlay::HintStyle::elements().shape);
+        .unwrap_or(overlay::HintStyle::elements().layout.shape);
     let badge_shape = create_combo(
         hwnd,
         hinstance,
@@ -1937,7 +1937,7 @@ fn collect_config() -> Option<(Config, bool)> {
             .map(|(shape, _)| *shape)
             .unwrap_or(overlay::BadgeShape::Callout);
         let initial_shape = overlay::BadgeShape::from_config(&init.element.shape)
-            .unwrap_or(overlay::HintStyle::elements().shape);
+            .unwrap_or(overlay::HintStyle::elements().layout.shape);
         let element_shape = if chosen_shape == initial_shape {
             init.element.shape.clone()
         } else {

@@ -36,15 +36,16 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use anyhow::{anyhow, Context, Result};
-use smallvec::SmallVec;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    MonitorFromRect, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, MonitorFromRect, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -65,47 +66,21 @@ use crate::Bounds;
 const CLASS_NAME: PCWSTR = w!("JumpkeyOverlayClass");
 const WINDOW_TITLE: PCWSTR = w!("Jumpkey Overlay");
 
-/// Pixel gap between the matchable badge and the optional "extra" pill,
-/// and the vertical gap between stacked badges after collision resolution.
-const PILL_GAP: i32 = 4;
-
-/// Hard cap on how many characters we lay out for the extra text. Past
-/// this, the title is trimmed with an ellipsis. Keeps very long window
-/// titles from making one badge wider than a monitor.
-const MAX_EXTRA_CHARS: usize = 50;
-
 pub use crate::app::hints::{Hint, PickModifier};
-
-/// Outline of a hint badge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BadgeShape {
-    /// Flat rectangle anchored in a corner of the element (the classic
-    /// vimium look, and the window picker's badge + title pill).
-    Rect,
-    /// Rounded label just below the element (or above / beside it when
-    /// that collides) with a small tail pointing at the element.
-    Callout,
-}
-
-impl BadgeShape {
-    /// Parse the config spelling (`"rect"` / `"callout"`, any case).
-    /// Empty or unknown → `None` (caller keeps the preset default).
-    pub fn from_config(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "rect" => Some(Self::Rect),
-            "callout" => Some(Self::Callout),
-            _ => None,
-        }
-    }
-}
+pub use crate::app::layout::BadgeShape;
+use crate::app::layout::{
+    arrowhead_polygon, lay_out_on_monitors, leader_endpoints, CalloutGeom, LaidHint, LayoutStyle,
+    Monitor, MonitorId, Point, Rect, Tail, TailDir, TextMetrics,
+};
 
 /// Visual presets for the overlay. The element and window pickers use
 /// different sizing/colors so the user can tell at a glance which mode
 /// they're in.
 #[derive(Debug, Clone, Copy)]
 pub struct HintStyle {
-    /// Pixel height of the bold label font.
-    pub font_height: i32,
+    /// Sizes and placement rules (font height, padding, anchor
+    /// preference, shape).
+    pub layout: LayoutStyle,
     /// Background fill of the matchable badge.
     pub badge_bg: COLORREF,
     /// Text color for the matchable badge.
@@ -117,10 +92,6 @@ pub struct HintStyle {
     pub extra_bg: COLORREF,
     /// Text color for the optional extra/title pill.
     pub extra_fg: COLORREF,
-    /// Horizontal padding inside each pill.
-    pub padding_x: i32,
-    /// Vertical padding inside each pill.
-    pub padding_y: i32,
     /// Window-wide opacity for badges (0..=255). 255 = fully opaque,
     /// values around 200-230 let the underlying UI bleed through enough
     /// to see what the badge is sitting on. The transparent color-key
@@ -142,23 +113,12 @@ pub struct HintStyle {
     /// `badge_bg` so the leader can stay legible on backgrounds that
     /// would otherwise wash out a translucent badge.
     pub leader_color: COLORREF,
-    /// When `true`, the layout pass tries to anchor badges *inside* their
-    /// element (top-left first). Use this for the window picker, where
-    /// targets are typically full-screen windows and an "above the
-    /// element" badge would render above the monitor and be invisible.
-    ///
-    /// When `false` (default), `OutsideTop` is tried first so that small
-    /// element badges sit just above the control they label, leaving the
-    /// underlying UI fully visible.
-    pub prefer_inside_anchor: bool,
     /// When `true`, `run_pick` scales `font_height` and padding by the
     /// target monitor's DPI factor. Set automatically when the user has
     /// not specified an explicit `font_size` in config (i.e. font_size=0).
     /// When `false`, the `font_height` is used as-is (user chose a
     /// concrete size).
     pub auto_scale_dpi: bool,
-    /// Badge outline. See [`BadgeShape`].
-    pub shape: BadgeShape,
 }
 
 impl HintStyle {
@@ -184,14 +144,12 @@ impl HintStyle {
     ///    the element outlined.
     pub fn elements() -> Self {
         Self {
-            font_height: 13,
+            layout: LayoutStyle::elements(),
             badge_bg: COLORREF(0x0000E5FF), // BGR yellow
             badge_fg: COLORREF(0x00000000),
             border: COLORREF(0x00202020),
             extra_bg: COLORREF(0x00202020),
             extra_fg: COLORREF(0x00FFFFFF),
-            padding_x: 3,
-            padding_y: 1,
             // ~76% opaque: small enough to see through, large enough to
             // stay readable on busy backgrounds. Trades a little
             // legibility for a dramatically calmer overlay.
@@ -204,12 +162,7 @@ impl HintStyle {
             // Same dark grey as the badge border — visually subordinate to
             // the badge itself but contrasts well against typical app UIs.
             leader_color: COLORREF(0x00202020),
-            // Anchor inside the top-left corner of the control. Combined
-            // with the smaller font this leaves the rest of the control
-            // visible so the user can confirm what they're about to click.
-            prefer_inside_anchor: true,
             auto_scale_dpi: true,
-            shape: BadgeShape::Callout,
         }
     }
 
@@ -219,14 +172,12 @@ impl HintStyle {
     /// maximized on the same monitor.
     pub fn windows() -> Self {
         Self {
-            font_height: 30,
+            layout: LayoutStyle::windows(),
             badge_bg: COLORREF(0x00FFAA33), // BGR teal-blue accent
             badge_fg: COLORREF(0x00FFFFFF),
             border: COLORREF(0x00101010),
             extra_bg: COLORREF(0x00202020), // dark gray
             extra_fg: COLORREF(0x00FFFFFF),
-            padding_x: 12,
-            padding_y: 6,
             // Slightly more opaque than the element picker — the window
             // badges are large and we'd rather lose a hair of see-through
             // than risk the title pill text smudging into a desktop image.
@@ -237,24 +188,14 @@ impl HintStyle {
             // is just visual noise here — turn it off by default.
             show_leader: false,
             leader_color: COLORREF(0x00101010),
-            // Window targets are typically maximized — anchoring the
-            // badge to the top-left of the window puts it inside the
-            // title bar area where it's clearly visible. `OutsideTop`
-            // would push it above the monitor for any window at y == 0.
-            prefer_inside_anchor: true,
             auto_scale_dpi: true,
-            shape: BadgeShape::Rect,
         }
     }
 
     /// Scale font and padding by a monitor DPI factor (1.0 = 96 DPI).
     /// Factors at or below 1.0 leave the style unchanged.
     pub fn scaled_for_dpi(mut self, scale: f32) -> Self {
-        if scale > 1.0 {
-            self.font_height = ((self.font_height as f32) * scale).round() as i32;
-            self.padding_x = ((self.padding_x as f32) * scale).ceil() as i32;
-            self.padding_y = ((self.padding_y as f32) * scale).ceil() as i32;
-        }
+        self.layout = self.layout.scaled_for_dpi(scale);
         self
     }
 
@@ -273,10 +214,10 @@ impl HintStyle {
             style.show_leader = show;
         }
         if c.font_size > 0 {
-            style.font_height = c.font_size as i32;
+            style.layout.font_height = c.font_size as i32;
             style.auto_scale_dpi = false;
         }
-        apply_shape_override(&mut style.shape, &c.shape);
+        apply_shape_override(&mut style.layout.shape, &c.shape);
         style
     }
 
@@ -292,10 +233,10 @@ impl HintStyle {
             style.show_leader = show;
         }
         if c.font_size > 0 {
-            style.font_height = c.font_size as i32;
+            style.layout.font_height = c.font_size as i32;
             style.auto_scale_dpi = false;
         }
-        apply_shape_override(&mut style.shape, &c.shape);
+        apply_shape_override(&mut style.layout.shape, &c.shape);
         style
     }
 }
@@ -357,211 +298,6 @@ pub fn parse_hex_color(s: &str) -> anyhow::Result<COLORREF> {
     Ok(COLORREF(bgr))
 }
 
-/// One hint after layout resolution, in client coordinates. We compute
-/// these once when the overlay is constructed; subsequent paints just
-/// blit them.
-struct LaidHint {
-    label: String,
-    extra: Option<String>,
-    badge_rect: RECT,
-    extra_rect: Option<RECT>,
-    /// Element bounds in client coordinates. Kept around so the painter
-    /// can draw a leader line / arrowhead from the badge to the actual
-    /// click target — useful when smart positioning shoved the badge off
-    /// the element to avoid a collision.
-    target_rect: RECT,
-    /// Drawn as a callout sprite (rounded body, with or without a tail).
-    /// Decided once in [`lay_out`]: callout shape and no extra pill.
-    callout: bool,
-    /// Callout tail pointing at the target. `Some` only when a callout
-    /// position won layout; `badge_rect` is then the callout body.
-    tail: Option<Tail>,
-}
-
-/// Direction a callout's tail points, i.e. which body edge it sits on.
-/// A callout *below* its element has an `Up` tail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum TailDir {
-    Up,
-    Down,
-    Left,
-    Right,
-}
-
-/// Callout tail: direction plus where the tip sits along its edge,
-/// measured from `badge_rect.left` (Up/Down) or `badge_rect.top`
-/// (Left/Right).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Tail {
-    dir: TailDir,
-    offset: i32,
-}
-
-/// Callout dimensions derived from the (already DPI-scaled) font size.
-#[derive(Debug, Clone, Copy)]
-struct CalloutGeom {
-    /// Tail length, from body edge to tip.
-    tail_h: i32,
-    /// Half the tail's base width.
-    tail_half_w: i32,
-    /// Body corner radius.
-    radius: i32,
-    /// Body height.
-    body_h: i32,
-    /// Horizontal padding between body edge and label text. Never less
-    /// than `radius`, so text stays clear of the rounded corners.
-    pad_x: i32,
-    /// How far the tail tip reaches *into* the element past its edge,
-    /// so the callout visibly overlaps what it labels. Capped per
-    /// element at a third of its size (see [`callout_candidates`]).
-    cut_in: i32,
-}
-
-impl CalloutGeom {
-    /// Closest the tail's centre may sit to a body corner without its
-    /// base running into the rounded corner.
-    fn inner(&self) -> i32 {
-        self.radius + self.tail_half_w
-    }
-
-    /// Body width for a label `label_w` pixels wide. At least wide
-    /// enough to fit a centred tail clear of both corners.
-    fn body_width(&self, label_w: i32) -> i32 {
-        (label_w + 2 * self.pad_x).max(2 * self.inner() + 2)
-    }
-}
-
-impl HintStyle {
-    /// Callout geometry when this style draws callouts, else `None`.
-    fn callout_geom_if_enabled(&self) -> Option<CalloutGeom> {
-        (self.shape == BadgeShape::Callout).then(|| self.callout_geom())
-    }
-
-    fn callout_geom(&self) -> CalloutGeom {
-        let f = self.font_height as f32;
-        let radius = ((f * 0.3).round() as i32).max(2);
-        let body_h = self.font_height + 2 * self.padding_y.max(2);
-        let tail_h = ((f * 0.45).round() as i32).max(4);
-        // Cap the base so a sideways tail still fits between the
-        // corners of the (short) body.
-        let tail_half_w = (((tail_h as f32) * 0.85).round() as i32)
-            .min((body_h - 2 * radius) / 2)
-            .max(2);
-        CalloutGeom {
-            tail_h,
-            tail_half_w,
-            radius,
-            body_h,
-            pad_x: self.padding_x.max(radius),
-            cut_in: (tail_h + 1) / 2,
-        }
-    }
-}
-
-/// Candidate callout placements around `target`, in preference order:
-/// below centred, above centred, below slid left/right, above slid
-/// left/right, then to the right and left of the element. Each entry is
-/// `(body, tail, bbox)` where `bbox` is the body plus its tail, the
-/// area that must be free of other badges.
-///
-/// Up/down tails aim at the target's horizontal centre, sideways tails
-/// at its vertical centre. The tip lands `cut_in` pixels inside the
-/// element's near edge (at most a third of the element's height or
-/// width, so tiny controls aren't covered). Sliding moves the
-/// body so the tip sits at the body's inner left or right edge, which
-/// lets a callout dodge a neighbour while still pointing at its element.
-fn callout_candidates(
-    target: &RECT,
-    body_w: i32,
-    g: CalloutGeom,
-) -> SmallVec<[(RECT, Tail, RECT); 8]> {
-    let cx = (target.left + target.right) / 2;
-    let cy = (target.top + target.bottom) / 2;
-    let inner = g.inner();
-    let cut_v = g.cut_in.min((target.bottom - target.top) / 3).max(0);
-    let cut_h = g.cut_in.min((target.right - target.left) / 3).max(0);
-    let mut out = SmallVec::new();
-
-    let vertical = |dir: TailDir, offset: i32| {
-        let left = cx - offset;
-        let (top, bbox_top, bbox_bottom) = match dir {
-            TailDir::Up => {
-                let tip_y = target.bottom - cut_v;
-                let top = tip_y + g.tail_h;
-                (top, tip_y, top + g.body_h)
-            }
-            _ => {
-                let tip_y = target.top + cut_v;
-                let top = tip_y - g.tail_h - g.body_h;
-                (top, top, tip_y)
-            }
-        };
-        let body = RECT {
-            left,
-            top,
-            right: left + body_w,
-            bottom: top + g.body_h,
-        };
-        let bbox = RECT {
-            top: bbox_top,
-            bottom: bbox_bottom,
-            ..body
-        };
-        (body, Tail { dir, offset }, bbox)
-    };
-    let centre = body_w / 2;
-    out.push(vertical(TailDir::Up, centre));
-    out.push(vertical(TailDir::Down, centre));
-    for dir in [TailDir::Up, TailDir::Down] {
-        out.push(vertical(dir, inner));
-        out.push(vertical(dir, body_w - inner));
-    }
-
-    let top = cy - g.body_h / 2;
-    let offset = cy - top;
-    // Right of the element, tail pointing left at it.
-    let tip_x = target.right - cut_h;
-    let left = tip_x + g.tail_h;
-    let body = RECT {
-        left,
-        top,
-        right: left + body_w,
-        bottom: top + g.body_h,
-    };
-    out.push((
-        body,
-        Tail {
-            dir: TailDir::Left,
-            offset,
-        },
-        RECT {
-            left: tip_x,
-            ..body
-        },
-    ));
-    // Left of the element, tail pointing right at it.
-    let tip_x = target.left + cut_h;
-    let right = tip_x - g.tail_h;
-    let body = RECT {
-        left: right - body_w,
-        top,
-        right,
-        bottom: top + g.body_h,
-    };
-    out.push((
-        body,
-        Tail {
-            dir: TailDir::Right,
-            offset,
-        },
-        RECT {
-            right: tip_x,
-            ..body
-        },
-    ));
-    out
-}
-
 struct OverlayState {
     laid: Vec<LaidHint>,
     style: HintStyle,
@@ -588,8 +324,8 @@ struct HintText {
 }
 
 /// Shrink `r` by `dx` on the left/right and `dy` on the top/bottom.
-fn inset(r: &RECT, dx: i32, dy: i32) -> RECT {
-    RECT {
+fn inset(r: &Rect, dx: i32, dy: i32) -> Rect {
+    Rect {
         left: r.left + dx,
         top: r.top + dy,
         right: r.right - dx,
@@ -603,11 +339,13 @@ impl OverlayState {
         style: HintStyle,
         origin_x: i32,
         origin_y: i32,
+        monitors: &[Monitor],
         text: &mut LabelText,
     ) -> Self {
-        let metrics = TextMetrics::measure(&style, text);
-        let laid = lay_out(&hints, &style, metrics, origin_x, origin_y);
-        let callout_geom = style.callout_geom_if_enabled();
+        let metrics = measure_text(&style, text);
+        let laid =
+            lay_out_on_monitors(&hints, &style.layout, metrics, origin_x, origin_y, monitors);
+        let callout_geom = style.layout.callout_geom_if_enabled();
         let text = Self::rasterize_text(&laid, &style, callout_geom, text);
         let mut sprites = HashMap::new();
         if let Some(g) = callout_geom {
@@ -637,10 +375,14 @@ impl OverlayState {
 
     /// Box the label text is centred in: inside the padding for rect
     /// badges, clear of the rounded corners and border for callouts.
-    fn label_rect(style: &HintStyle, geom: Option<CalloutGeom>, laid: &LaidHint) -> RECT {
+    fn label_rect(style: &HintStyle, geom: Option<CalloutGeom>, laid: &LaidHint) -> Rect {
         match (geom, laid.callout) {
             (Some(g), true) => inset(&laid.badge_rect, g.radius, 1),
-            _ => inset(&laid.badge_rect, style.padding_x, style.padding_y),
+            _ => inset(
+                &laid.badge_rect,
+                style.layout.padding_x,
+                style.layout.padding_y,
+            ),
         }
     }
 
@@ -653,7 +395,7 @@ impl OverlayState {
     ) -> Vec<HintText> {
         let mut items = Vec::with_capacity(laid.len());
         let mut at = Vec::with_capacity(laid.len());
-        fn item<'a>(text: &'a str, font: Font, r: &RECT) -> TextItem<'a> {
+        fn item<'a>(text: &'a str, font: Font, r: &Rect) -> TextItem<'a> {
             TextItem {
                 text,
                 font,
@@ -666,7 +408,7 @@ impl OverlayState {
             items.push(item(&h.label, label_font(style), &r));
             at.push((r.left, r.top));
             if let (Some(er), Some(extra)) = (&h.extra_rect, &h.extra) {
-                let r = inset(er, style.padding_x, style.padding_y);
+                let r = inset(er, style.layout.padding_x, style.layout.padding_y);
                 items.push(item(extra, extra_font(style), &r));
                 at.push((r.left, r.top));
             }
@@ -907,119 +649,49 @@ impl OverlayState {
     }
 }
 
-/// Anchor strategy for placing a badge relative to its target element.
-///
-/// We try these in order and pick the first one that doesn't collide with
-/// an already-placed badge **and** stays inside the source element's
-/// monitor. The order is tuned so the layout still *feels* like "badge
-/// sits on the top-left of the thing" most of the time, while giving us
-/// escape hatches when two elements share the same anchor or when the
-/// element is too close to a monitor edge for the preferred placement
-/// to fit.
-#[derive(Debug, Clone, Copy)]
-enum BadgePosition {
-    /// Top-left of the element. The classic vimium/jumpkey look — keeps
-    /// labels visually associated with the *start* of the control.
-    TopLeft,
-    /// Top-right of the element. Useful when the top-left of two adjacent
-    /// controls would collide (think: two buttons in a toolbar).
-    TopRight,
-    /// Outside, just above the element. Falls off the element entirely so
-    /// nothing visual is obscured. Skipped automatically when the element
-    /// is too close to its monitor's top edge.
-    OutsideTop,
-    /// Outside, just below the element. The fallback when `OutsideTop`
-    /// would clip off the top of the monitor (or off into the previous
-    /// monitor on multi-monitor setups).
-    OutsideBottom,
-    /// Bottom-right of the element. Last "still on the element" option
-    /// before we resort to vertical stacking.
-    BottomRight,
-}
-
-/// Default candidate order: badge above the element first, then on it,
-/// then below it as the off-element fallback. Used by the element picker
-/// — small UI controls benefit from having the badge offset above them
-/// so the user can see what they're about to invoke before pressing
-/// the matching keys.
-const ELEMENT_POSITION_CANDIDATES: [BadgePosition; 5] = [
-    BadgePosition::OutsideTop,
-    BadgePosition::TopLeft,
-    BadgePosition::TopRight,
-    BadgePosition::BottomRight,
-    BadgePosition::OutsideBottom,
-];
-
-/// Window-picker candidate order: badge inside the window's top-left
-/// (i.e. on the title bar) first. `OutsideTop` is dropped because for
-/// any window at `y == 0` (i.e. maximized on the top of a monitor) it
-/// would render above the monitor and be invisible.
-const WINDOW_POSITION_CANDIDATES: [BadgePosition; 3] = [
-    BadgePosition::TopLeft,
-    BadgePosition::TopRight,
-    BadgePosition::BottomRight,
-];
-
-/// Compute the (x, y) anchor (in client coordinates) for a given strategy.
-///
-/// `bounds` is the element's screen-space rect, `total_w`/`total_h` are
-/// the badge+extra-pill dimensions, and `origin_x`/`origin_y` translate
-/// from screen-space into client-space.
-fn anchor_for(
-    pos: BadgePosition,
-    bounds: &Bounds,
-    total_w: i32,
-    total_h: i32,
-    origin_x: i32,
-    origin_y: i32,
-) -> (i32, i32) {
-    let x_base = bounds.x - origin_x;
-    let y_base = bounds.y - origin_y;
-    match pos {
-        BadgePosition::TopLeft => (x_base, y_base),
-        BadgePosition::TopRight => (x_base + bounds.width - total_w, y_base),
-        BadgePosition::OutsideTop => (x_base, y_base - total_h - PILL_GAP),
-        BadgePosition::OutsideBottom => (x_base, y_base + bounds.height + PILL_GAP),
-        BadgePosition::BottomRight => (
-            x_base + bounds.width - total_w,
-            y_base + bounds.height - total_h,
-        ),
+/// Every display, with its bounds and scaling, in enumeration order.
+/// One call per pick: well under 1 ms.
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn add(
+        monitor: HMONITOR,
+        _dc: HDC,
+        _clip: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` is the `Vec` passed below, alive for the call.
+        let out = &mut *(data.0 as *mut Vec<Monitor>);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            let r = info.rcMonitor;
+            out.push(Monitor {
+                id: MonitorId(monitor.0 as usize as u64),
+                bounds: Bounds {
+                    x: r.left,
+                    y: r.top,
+                    width: r.right - r.left,
+                    height: r.bottom - r.top,
+                },
+                scale: dpi_x as f32 / 96.0,
+            });
+        }
+        BOOL(1)
     }
-}
-
-/// Bounds of the monitor whose work area contains the most of `bounds`,
-/// in screen-space (physical pixels).
-///
-/// Returns `None` when the monitor query fails — the caller treats that
-/// as "no monitor constraint, place anywhere" rather than refusing to
-/// lay out.
-unsafe fn monitor_for_bounds(bounds: &Bounds) -> Option<RECT> {
-    let rect = RECT {
-        left: bounds.x,
-        top: bounds.y,
-        right: bounds.x + bounds.width,
-        bottom: bounds.y + bounds.height,
-    };
-    let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-        return None;
+    let mut out: Vec<Monitor> = Vec::new();
+    // SAFETY: the callback only runs during this call, while `out` lives.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(add),
+            LPARAM(&mut out as *mut Vec<Monitor> as isize),
+        );
     }
-    Some(info.rcMonitor)
-}
-
-/// Translate a screen-space `RECT` into the same client-space the
-/// renderer uses (origin = top-left of the virtual desktop).
-fn screen_to_client_rect(rect: RECT, origin_x: i32, origin_y: i32) -> RECT {
-    RECT {
-        left: rect.left - origin_x,
-        top: rect.top - origin_y,
-        right: rect.right - origin_x,
-        bottom: rect.bottom - origin_y,
-    }
+    out
 }
 
 /// DPI scale factor for the monitor containing `bounds`. Returns 1.0 at
@@ -1054,50 +726,30 @@ pub fn primary_monitor_dpi_scale() -> f32 {
 
 /// Suggested element badge font size for the primary monitor's DPI.
 pub fn suggested_element_font_size() -> i32 {
-    let base = HintStyle::elements().font_height;
+    let base = HintStyle::elements().layout.font_height;
     (base as f32 * primary_monitor_dpi_scale()).round() as i32
 }
 
 /// Suggested window badge font size for the primary monitor's DPI.
 pub fn suggested_window_font_size() -> i32 {
-    let base = HintStyle::windows().font_height;
+    let base = HintStyle::windows().layout.font_height;
     (base as f32 * primary_monitor_dpi_scale()).round() as i32
 }
 
-/// True when `rect` is fully contained inside `monitor` (in the same
-/// coordinate space). Used during layout to drop candidate positions
-/// that would push the badge off the source element's monitor.
-fn rect_inside_monitor(rect: &RECT, monitor: &RECT) -> bool {
-    rect.left >= monitor.left
-        && rect.top >= monitor.top
-        && rect.right <= monitor.right
-        && rect.bottom <= monitor.bottom
-}
-
-/// Resolve hint anchors into final draw rectangles.
-///
-/// Two responsibilities:
-///
-/// 1. Convert each hint's screen-space anchor to client-space (subtract
-///    the virtual-desktop origin so labels land on the right monitor on
-///    multi-monitor setups whose primary isn't the leftmost).
-/// 2. Detect collisions between badges. We try a small set of anchor
-///    positions (style-dependent — [`ELEMENT_POSITION_CANDIDATES`] or
-///    [`WINDOW_POSITION_CANDIDATES`]) for each hint before falling
-///    back to vertical stacking from the original anchor. This keeps two
-///    adjacent controls from rendering badges on top of each other while
-///    still keeping each badge close to its element.
-///
-/// We estimate text widths from the font height rather than measuring
-/// (which would need an HDC and font selection here). For Segoe UI Bold a
-/// glyph is roughly 0.62 × font height; for the regular extra-pill text
-/// it's around 0.50. Generous enough to avoid clipping; close enough that
-/// the layout feels tight.
 /// Font for a style's matchable labels.
 fn label_font(style: &HintStyle) -> Font {
     Font {
-        px: style.font_height,
+        px: style.layout.font_height,
         role: Role::Label,
+    }
+}
+
+/// Per-character advances measured from the font the labels are drawn
+/// with, so badge widths match the drawn text.
+fn measure_text(style: &HintStyle, text: &mut LabelText) -> TextMetrics {
+    TextMetrics {
+        label_advance: text.advance(label_font(style)),
+        extra_advance: text.advance(extra_font(style)),
     }
 }
 
@@ -1105,454 +757,9 @@ fn label_font(style: &HintStyle) -> Font {
 /// height in regular weight, visible but clearly secondary.
 fn extra_font(style: &HintStyle) -> Font {
     Font {
-        px: (style.font_height * 3) / 4,
+        px: (style.layout.font_height * 3) / 4,
         role: Role::Title,
     }
-}
-
-/// Per-character advance widths (px) used to size badges. The overlay
-/// font is monospaced, so a label is `chars × advance` wide.
-#[derive(Debug, Clone, Copy)]
-struct TextMetrics {
-    label_advance: f32,
-    extra_advance: f32,
-}
-
-impl TextMetrics {
-    /// Advances measured from the font the labels are drawn with, so
-    /// badge widths match the drawn text.
-    fn measure(style: &HintStyle, text: &mut LabelText) -> Self {
-        Self {
-            label_advance: text.advance(label_font(style)),
-            extra_advance: text.advance(extra_font(style)),
-        }
-    }
-
-    /// Font-free estimate (the ratios layout used before text was
-    /// measured). Keeps layout tests independent of installed fonts.
-    #[cfg(any(test, feature = "bench"))]
-    fn estimate(style: &HintStyle) -> Self {
-        let fh = style.font_height as f32;
-        Self {
-            label_advance: ((fh * 0.62) as i32) as f32,
-            extra_advance: ((fh * 0.50) as i32) as f32,
-        }
-    }
-
-    fn label_w(&self, chars: usize) -> i32 {
-        (chars as f32 * self.label_advance).ceil() as i32
-    }
-
-    fn extra_w(&self, chars: usize) -> i32 {
-        (chars as f32 * self.extra_advance).ceil() as i32
-    }
-}
-
-/// [`lay_out`] with [`TextMetrics::estimate`], for tests and benches.
-#[cfg(any(test, feature = "bench"))]
-fn lay_out_estimated(
-    hints: &[Hint],
-    style: &HintStyle,
-    origin_x: i32,
-    origin_y: i32,
-) -> Vec<LaidHint> {
-    lay_out(
-        hints,
-        style,
-        TextMetrics::estimate(style),
-        origin_x,
-        origin_y,
-    )
-}
-
-fn lay_out(
-    hints: &[Hint],
-    style: &HintStyle,
-    metrics: TextMetrics,
-    origin_x: i32,
-    origin_y: i32,
-) -> Vec<LaidHint> {
-    let row_h = style.font_height + style.padding_y * 2;
-
-    // Process hints in reading order (top-then-left) so collision
-    // resolution stacks predictably from the natural anchor downward.
-    let mut order: Vec<usize> = (0..hints.len()).collect();
-    order.sort_by_key(|&i| (hints[i].bounds.y - origin_y, hints[i].bounds.x - origin_x));
-
-    let mut result: Vec<Option<LaidHint>> = (0..hints.len()).map(|_| None).collect();
-    // Bounding box (in client coords) of every laid hint, kept dense so
-    // the spatial grid can index into it; collision queries iterate the
-    // grid's bucket lists, not the whole vector.
-    let mut placed: Vec<RECT> = Vec::with_capacity(hints.len());
-    let mut grid = SpatialGrid::with_capacity(hints.len());
-
-    // Callouts only make sense for a lone label: a hint with an extra
-    // title pill (window picker) keeps the rectangular layout.
-    let callout_geom = style.callout_geom_if_enabled();
-
-    for &i in &order {
-        let h = &hints[i];
-        let callout = callout_geom.filter(|_| h.extra.is_none());
-
-        let label_w = metrics.label_w(h.label.chars().count());
-        let (badge_w, row_h) = match callout {
-            Some(g) => (g.body_width(label_w), g.body_h),
-            None => (label_w + style.padding_x * 2, row_h),
-        };
-
-        let extra_w = h.extra.as_ref().map(|s| {
-            let chars = s.chars().count().min(MAX_EXTRA_CHARS);
-            metrics.extra_w(chars) + style.padding_x * 2
-        });
-
-        let total_w = badge_w + extra_w.map(|w| PILL_GAP + w).unwrap_or(0);
-        let total_h = row_h;
-
-        // Determine which monitor owns this element. We constrain badge
-        // placement to that monitor so a hint at the right edge of a
-        // 1920px monitor never bleeds onto the leftmost pixel column of
-        // the next monitor over (a confusing UX bug on multi-monitor
-        // setups). When the monitor query fails (rare; usually means
-        // some odd virtual display) we fall back to "no constraint" so
-        // we still produce *some* layout.
-        let monitor_client = unsafe {
-            monitor_for_bounds(&h.bounds).map(|m| screen_to_client_rect(m, origin_x, origin_y))
-        };
-
-        // Element rect in client space. Callouts aim their tail at it,
-        // and the leader-line painter needs it to figure out where each
-        // badge should point.
-        let target_rect = RECT {
-            left: h.bounds.x - origin_x,
-            top: h.bounds.y - origin_y,
-            right: h.bounds.x - origin_x + h.bounds.width,
-            bottom: h.bounds.y - origin_y + h.bounds.height,
-        };
-
-        // Phase 0 (callout shape): below / above / slid / beside the
-        // element with a tail on it. First spot that is free and on the
-        // element's monitor wins; otherwise fall through to the corner
-        // positions below, drawn as a rounded badge without a tail.
-        if let Some(g) = callout {
-            let spot = callout_candidates(&target_rect, badge_w, g)
-                .into_iter()
-                .find(|(_, _, bbox)| {
-                    monitor_client.map_or(true, |m| rect_inside_monitor(bbox, &m))
-                        && !grid.any_intersects(bbox, &placed)
-                });
-            if let Some((badge_rect, tail, bbox)) = spot {
-                let idx = placed.len();
-                placed.push(bbox);
-                grid.insert(idx, &bbox);
-                result[i] = Some(LaidHint {
-                    label: h.label.clone(),
-                    extra: None,
-                    badge_rect,
-                    extra_rect: None,
-                    target_rect,
-                    callout: true,
-                    tail: Some(tail),
-                });
-                continue;
-            }
-        }
-
-        // Phase 1: try each anchor strategy in order. The first one that
-        // doesn't collide with an already-placed badge AND fits on the
-        // source element's monitor wins. The order is style-dependent —
-        // see `WINDOW_POSITION_CANDIDATES` for why the window picker
-        // can't use `OutsideTop`.
-        let candidates: &[BadgePosition] = if style.prefer_inside_anchor {
-            &WINDOW_POSITION_CANDIDATES
-        } else {
-            &ELEMENT_POSITION_CANDIDATES
-        };
-        let mut chosen: Option<(i32, i32)> = None;
-        for &pos in candidates {
-            let (cx, cy) = anchor_for(pos, &h.bounds, total_w, total_h, origin_x, origin_y);
-            let candidate = RECT {
-                left: cx,
-                top: cy,
-                right: cx + total_w,
-                bottom: cy + total_h,
-            };
-            // Cross-monitor guard: if we know the element's monitor and
-            // this candidate would land outside it, reject the candidate
-            // and try the next strategy. Without this, an element at
-            // y == 0 with the element-style preference for `OutsideTop`
-            // would render its badge on the previous monitor (or off the
-            // virtual desktop entirely).
-            if let Some(m) = monitor_client {
-                if !rect_inside_monitor(&candidate, &m) {
-                    continue;
-                }
-            }
-            if !grid.any_intersects(&candidate, &placed) {
-                chosen = Some((cx, cy));
-                break;
-            }
-        }
-
-        // Phase 2: fall back to "stack downward from the original anchor"
-        // if every preferred position is already taken. Bounded by a
-        // safety cap so a pathological input can't loop forever.
-        let (x, mut y) = chosen.unwrap_or_else(|| {
-            anchor_for(
-                BadgePosition::TopLeft,
-                &h.bounds,
-                total_w,
-                total_h,
-                origin_x,
-                origin_y,
-            )
-        });
-
-        if chosen.is_none() {
-            let mut attempts = 0;
-            loop {
-                let candidate = RECT {
-                    left: x,
-                    top: y,
-                    right: x + total_w,
-                    bottom: y + total_h,
-                };
-                if !grid.any_intersects(&candidate, &placed) {
-                    break;
-                }
-                y += row_h + PILL_GAP;
-                attempts += 1;
-                if attempts > 256 {
-                    break;
-                }
-            }
-        }
-
-        // Phase 3: clamp the final placement to the source monitor.
-        // Even when phase-1 picked a candidate that fit, phase-2's
-        // stacking loop or aggressive fallbacks may have walked the
-        // badge below the monitor's bottom edge. Pull it back up
-        // instead of letting it leak to the next monitor.
-        let (mut x, mut y) = (x, y);
-        if let Some(m) = monitor_client {
-            if x + total_w > m.right {
-                x = m.right - total_w;
-            }
-            if x < m.left {
-                x = m.left;
-            }
-            if y + total_h > m.bottom {
-                y = m.bottom - total_h;
-            }
-            if y < m.top {
-                y = m.top;
-            }
-        }
-
-        let badge_rect = RECT {
-            left: x,
-            top: y,
-            right: x + badge_w,
-            bottom: y + row_h,
-        };
-        let extra_rect = extra_w.map(|w| RECT {
-            left: x + badge_w + PILL_GAP,
-            top: y,
-            right: x + badge_w + PILL_GAP + w,
-            bottom: y + row_h,
-        });
-
-        let bbox = RECT {
-            left: x,
-            top: y,
-            right: x + total_w,
-            bottom: y + total_h,
-        };
-        let idx = placed.len();
-        placed.push(bbox);
-        grid.insert(idx, &bbox);
-        result[i] = Some(LaidHint {
-            label: h.label.clone(),
-            extra: h.extra.clone(),
-            badge_rect,
-            extra_rect,
-            target_rect,
-            callout: callout.is_some(),
-            tail: None,
-        });
-    }
-
-    result
-        .into_iter()
-        .map(|o| o.expect("laid every hint"))
-        .collect()
-}
-
-fn rects_intersect(a: &RECT, b: &RECT) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
-}
-
-/// Cell side, in client pixels, for [`SpatialGrid`]. Tuned to roughly
-/// the size of a window-style badge so the typical badge touches 1-4
-/// cells, never enough to make the per-cell list grow past `SmallVec`'s
-/// inline capacity.
-const GRID_CELL: i32 = 64;
-
-/// Hash-bucketed broad-phase index for badge bounding boxes. Each cell
-/// holds the indices (into the caller-owned `Vec<RECT>`) of every
-/// placed rect that touches the cell. Collision queries hit only the
-/// cells the candidate overlaps, dropping `lay_out`'s collision pass
-/// from O(n²) to amortized O(n) for our typical n = 50-800 badges.
-///
-/// Key choices:
-/// - `i32` cell coords let us bucket the full virtual-desktop range
-///   without overflow even for the +/-32k px coords on extreme
-///   multi-monitor setups.
-/// - `SmallVec<[usize; 8]>` inlines the bucket contents until a cell
-///   gets unusually crowded, which keeps the per-bucket allocation
-///   count at zero for the common case.
-struct SpatialGrid {
-    cells: HashMap<(i32, i32), SmallVec<[usize; 8]>>,
-}
-
-impl SpatialGrid {
-    fn with_capacity(hint_count: usize) -> Self {
-        // Each badge typically lights up 1-4 cells, so reserving for
-        // ~2x the badge count avoids most rehash bumps without
-        // over-allocating for tiny picks.
-        Self {
-            cells: HashMap::with_capacity(hint_count.saturating_mul(2)),
-        }
-    }
-
-    /// Range of cell coordinates a rect overlaps, expressed as the
-    /// half-open `(x_lo..x_hi, y_lo..y_hi)`.
-    fn cell_range(rect: &RECT) -> (i32, i32, i32, i32) {
-        let x_lo = rect.left.div_euclid(GRID_CELL);
-        let y_lo = rect.top.div_euclid(GRID_CELL);
-        // -1 on the upper edge so a rect that ends exactly on a cell
-        // boundary doesn't claim the next cell over (right/bottom in
-        // RECT are exclusive).
-        let x_hi = (rect.right - 1).div_euclid(GRID_CELL);
-        let y_hi = (rect.bottom - 1).div_euclid(GRID_CELL);
-        (x_lo, y_lo, x_hi, y_hi)
-    }
-
-    fn insert(&mut self, idx: usize, rect: &RECT) {
-        if rect.right <= rect.left || rect.bottom <= rect.top {
-            return;
-        }
-        let (x_lo, y_lo, x_hi, y_hi) = Self::cell_range(rect);
-        for cy in y_lo..=y_hi {
-            for cx in x_lo..=x_hi {
-                self.cells.entry((cx, cy)).or_default().push(idx);
-            }
-        }
-    }
-
-    /// True if any previously-inserted rect (looked up via `placed`)
-    /// intersects `candidate`. Visits each candidate-id at most once
-    /// per cell, then deduplicates via a tiny stack-allocated set so
-    /// rects spanning multiple cells don't get tested twice.
-    fn any_intersects(&self, candidate: &RECT, placed: &[RECT]) -> bool {
-        if candidate.right <= candidate.left || candidate.bottom <= candidate.top {
-            return false;
-        }
-        let (x_lo, y_lo, x_hi, y_hi) = Self::cell_range(candidate);
-        let mut seen: SmallVec<[usize; 16]> = SmallVec::new();
-        for cy in y_lo..=y_hi {
-            for cx in x_lo..=x_hi {
-                let Some(bucket) = self.cells.get(&(cx, cy)) else {
-                    continue;
-                };
-                for &idx in bucket {
-                    if seen.contains(&idx) {
-                        continue;
-                    }
-                    seen.push(idx);
-                    if rects_intersect(&placed[idx], candidate) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-}
-
-/// Pick start/end points for the leader line connecting `badge` to
-/// `target`. Returns `(start_on_badge, end_on_target)`.
-///
-/// We classify the relative position of the badge along each axis
-/// (left/inside/right and above/inside/below) and pick the edges that
-/// face each other. For axis-aligned cases (badge purely above /
-/// purely beside the target) this collapses to a clean perpendicular
-/// arrow; for diagonal cases (badge in a corner outside the element)
-/// we get a clean diagonal pointing at the nearest corner of the
-/// element.
-fn leader_endpoints(badge: &RECT, target: &RECT) -> (POINT, POINT) {
-    // Horizontal classification.
-    let (badge_x, target_x) = if badge.right <= target.left {
-        (badge.right, target.left)
-    } else if badge.left >= target.right {
-        (badge.left, target.right)
-    } else {
-        // Overlap on this axis — meet at the centre of the overlap so
-        // the arrow stays inside both rects horizontally.
-        let cx = (badge.left.max(target.left) + badge.right.min(target.right)) / 2;
-        (cx, cx)
-    };
-
-    let (badge_y, target_y) = if badge.bottom <= target.top {
-        (badge.bottom, target.top)
-    } else if badge.top >= target.bottom {
-        (badge.top, target.bottom)
-    } else {
-        let cy = (badge.top.max(target.top) + badge.bottom.min(target.bottom)) / 2;
-        (cy, cy)
-    };
-
-    (
-        POINT {
-            x: badge_x,
-            y: badge_y,
-        },
-        POINT {
-            x: target_x,
-            y: target_y,
-        },
-    )
-}
-
-/// Build the three vertices of a small filled triangle pointing from
-/// `start` toward `end`, with the tip at `end`.
-///
-/// The arrowhead is a fixed ~6×6 px triangle — big enough to read at a
-/// glance without competing with the badge for visual weight.
-fn arrowhead_polygon(start: POINT, end: POINT) -> [POINT; 3] {
-    const HEAD_LEN: f32 = 7.0;
-    const HEAD_HALF_W: f32 = 4.0;
-
-    let dx = (end.x - start.x) as f32;
-    let dy = (end.y - start.y) as f32;
-    let len = (dx * dx + dy * dy).sqrt().max(1.0);
-    let ux = dx / len;
-    let uy = dy / len;
-    // Perpendicular to (ux, uy), rotated 90° clockwise.
-    let px = -uy;
-    let py = ux;
-
-    let base_x = end.x as f32 - ux * HEAD_LEN;
-    let base_y = end.y as f32 - uy * HEAD_LEN;
-
-    let left = POINT {
-        x: (base_x + px * HEAD_HALF_W).round() as i32,
-        y: (base_y + py * HEAD_HALF_W).round() as i32,
-    };
-    let right = POINT {
-        x: (base_x - px * HEAD_HALF_W).round() as i32,
-        y: (base_y - py * HEAD_HALF_W).round() as i32,
-    };
-    [end, left, right]
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1833,16 +1040,22 @@ impl PersistentOverlay {
                 let scale = dpi_scale_for_bounds(&first.bounds);
                 style = style.scaled_for_dpi(scale);
                 if scale > 1.0 {
-                    tracing::debug!(scale, font_height = style.font_height, "DPI-scaled overlay");
+                    tracing::debug!(
+                        scale,
+                        font_height = style.layout.font_height,
+                        "DPI-scaled overlay"
+                    );
                 }
             }
         }
+        let monitors = monitors();
         let _s = crate::tel_span!("overlay_state", n = hints.len() as u64).entered();
         Ok(OverlayState::new(
             hints,
             style,
             self.origin_x,
             self.origin_y,
+            &monitors,
             &mut self.text,
         ))
     }
@@ -1933,7 +1146,7 @@ unsafe fn put_pixel_argb(bits: *mut u8, dib_w: i32, dib_h: i32, x: i32, y: i32, 
 
 /// Fill `rect ∩ dib` with one premultiplied pixel value. Used for badge
 /// fills and the four edges of [`frame_rect_argb`].
-unsafe fn fill_rect_argb(bits: *mut u8, dib_w: i32, dib_h: i32, rect: &RECT, px: [u8; 4]) {
+unsafe fn fill_rect_argb(bits: *mut u8, dib_w: i32, dib_h: i32, rect: &Rect, px: [u8; 4]) {
     let x0 = rect.left.max(0);
     let y0 = rect.top.max(0);
     let x1 = rect.right.min(dib_w);
@@ -1989,29 +1202,29 @@ unsafe fn blit_coverage(
 /// 1px frame around `rect`, drawn directly into the DIB. Mirrors
 /// `FrameRect`'s semantics (rect.right and rect.bottom are exclusive)
 /// so callers can keep the same coordinates they used with GDI.
-unsafe fn frame_rect_argb(bits: *mut u8, dib_w: i32, dib_h: i32, rect: &RECT, color: [u8; 4]) {
+unsafe fn frame_rect_argb(bits: *mut u8, dib_w: i32, dib_h: i32, rect: &Rect, color: [u8; 4]) {
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
-    let top = RECT {
+    let top = Rect {
         left: rect.left,
         top: rect.top,
         right: rect.right,
         bottom: rect.top + 1,
     };
-    let bottom = RECT {
+    let bottom = Rect {
         left: rect.left,
         top: rect.bottom - 1,
         right: rect.right,
         bottom: rect.bottom,
     };
-    let left = RECT {
+    let left = Rect {
         left: rect.left,
         top: rect.top,
         right: rect.left + 1,
         bottom: rect.bottom,
     };
-    let right = RECT {
+    let right = Rect {
         left: rect.right - 1,
         top: rect.top,
         right: rect.right,
@@ -2070,7 +1283,7 @@ unsafe fn fill_triangle_argb(
     bits: *mut u8,
     dib_w: i32,
     dib_h: i32,
-    pts: &[POINT; 3],
+    pts: &[Point; 3],
     color: [u8; 4],
 ) {
     let min_x = pts.iter().map(|p| p.x).min().unwrap_or(0).max(0);
@@ -2515,7 +1728,8 @@ pub mod bench {
     /// Run only the layout pass. Returns the hint count so the optimizer
     /// can't discard the work.
     pub fn lay_out_only(hints: &[Hint], style: &HintStyle) -> usize {
-        lay_out_estimated(hints, style, 0, 0).len()
+        // What a pick pays: one monitor enumeration, then the layout.
+        crate::app::layout::lay_out_estimated(hints, &style.layout, 0, 0, &super::monitors()).len()
     }
 
     /// Size of the virtual desktop (every monitor's bounding box), the
@@ -2642,7 +1856,10 @@ pub mod bench {
         /// persistent overlay does across picks.
         pub fn new(hints: Vec<Hint>, style: HintStyle) -> Self {
             BENCH_TEXT.with(|t| {
-                Self(unsafe { OverlayState::new(hints, style, 0, 0, &mut t.borrow_mut()) })
+                let monitors = super::monitors();
+                Self(unsafe {
+                    OverlayState::new(hints, style, 0, 0, &monitors, &mut t.borrow_mut())
+                })
             })
         }
 
@@ -2781,289 +1998,17 @@ mod opacity_tests {
 }
 
 #[cfg(test)]
-mod layout_tests {
-    use super::*;
-
-    /// Element preset pinned to the rectangular shape: these tests cover
-    /// the corner-anchor layout. Callout layout lives in `callout_tests`.
-    fn element_style() -> HintStyle {
-        HintStyle {
-            shape: BadgeShape::Rect,
-            ..HintStyle::elements()
-        }
-    }
-
-    fn window_style() -> HintStyle {
-        HintStyle::windows()
-    }
-
-    fn hint(x: i32, y: i32, w: i32, h: i32, label: &str) -> Hint {
-        Hint {
-            bounds: Bounds {
-                x,
-                y,
-                width: w,
-                height: h,
-            },
-            label: label.to_string(),
-            extra: None,
-        }
-    }
-
-    #[test]
-    fn element_style_places_single_hint_inside_top_left() {
-        // v0.4.x: the element style now prefers `TopLeft` so the badge
-        // sits inside the top-left corner of the control rather than
-        // floating above it. Combined with the smaller font + lower
-        // opacity this keeps the rest of the control visible while the
-        // user types — the previous OutsideTop placement turned dense
-        // screens (multi-monitor + Cursor / VS Code) into a wall of
-        // overlapping badges.
-        let style = element_style();
-        let laid = lay_out_estimated(&[hint(100, 200, 50, 30, "a")], &style, 0, 0);
-        assert_eq!(laid[0].badge_rect.left, 100);
-        assert_eq!(laid[0].badge_rect.top, 200);
-    }
-
-    #[test]
-    fn window_style_places_single_hint_inside_top_left() {
-        // The window style prefers `TopLeft` because window targets are
-        // typically maximized — `OutsideTop` would push the badge above
-        // the monitor and make it invisible.
-        let style = window_style();
-        let laid = lay_out_estimated(&[hint(100, 200, 800, 600, "a")], &style, 0, 0);
-        assert_eq!(laid[0].badge_rect.left, 100);
-        assert_eq!(laid[0].badge_rect.top, 200);
-    }
-
-    #[test]
-    fn second_hint_sharing_anchor_picks_alternate_position() {
-        // Two hints at the same anchor — the smart-positioning pass should
-        // shove the second one to a different corner instead of stacking
-        // it directly below. We use the window style here so the test
-        // reasons in concrete top-left coordinates without having to
-        // subtract the OutsideTop offset.
-        let style = window_style();
-        let laid = lay_out_estimated(
-            &[hint(0, 0, 200, 100, "a"), hint(0, 0, 200, 100, "b")],
-            &style,
-            0,
-            0,
-        );
-        // First hint takes the top-left.
-        assert_eq!(laid[0].badge_rect.left, 0);
-        assert_eq!(laid[0].badge_rect.top, 0);
-        // Second hint must end up somewhere that doesn't overlap the
-        // first — exact corner depends on which candidate frees first,
-        // but it should NOT be at (0, 0).
-        assert!(
-            laid[1].badge_rect.left != 0 || laid[1].badge_rect.top != 0,
-            "second hint should pick a non-colliding alternate position"
-        );
-    }
-
-    #[test]
-    fn anchor_for_top_right_subtracts_badge_width() {
-        let bounds = Bounds {
-            x: 100,
-            y: 200,
-            width: 300,
-            height: 50,
-        };
-        let (x, _y) = anchor_for(BadgePosition::TopRight, &bounds, 60, 24, 0, 0);
-        assert_eq!(x, 100 + 300 - 60);
-    }
-
-    #[test]
-    fn anchor_for_outside_top_lifts_above() {
-        let bounds = Bounds {
-            x: 0,
-            y: 100,
-            width: 50,
-            height: 30,
-        };
-        let (_x, y) = anchor_for(BadgePosition::OutsideTop, &bounds, 40, 24, 0, 0);
-        assert!(y < 100, "OutsideTop must place the badge above the element");
-    }
-
-    #[test]
-    fn anchor_for_outside_bottom_drops_below() {
-        let bounds = Bounds {
-            x: 0,
-            y: 100,
-            width: 50,
-            height: 30,
-        };
-        let (_x, y) = anchor_for(BadgePosition::OutsideBottom, &bounds, 40, 24, 0, 0);
-        assert!(
-            y > 100 + 30,
-            "OutsideBottom must place the badge fully below the element"
-        );
-    }
-
-    #[test]
-    fn rect_inside_monitor_accepts_contained_rect() {
-        let monitor = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let inside = RECT {
-            left: 100,
-            top: 100,
-            right: 200,
-            bottom: 130,
-        };
-        assert!(rect_inside_monitor(&inside, &monitor));
-    }
-
-    #[test]
-    fn rect_inside_monitor_rejects_overlap_left_edge() {
-        let monitor = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let leaks = RECT {
-            left: -10,
-            top: 100,
-            right: 50,
-            bottom: 130,
-        };
-        assert!(!rect_inside_monitor(&leaks, &monitor));
-    }
-
-    #[test]
-    fn rect_inside_monitor_rejects_overlap_top_edge() {
-        // Element at y=0 with OutsideTop placement would push the badge
-        // above the monitor — that's exactly the case smart positioning
-        // exists to detect.
-        let monitor = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let leaks = RECT {
-            left: 100,
-            top: -30,
-            right: 200,
-            bottom: 0,
-        };
-        assert!(!rect_inside_monitor(&leaks, &monitor));
-    }
-
-    #[test]
-    fn screen_to_client_rect_subtracts_origin() {
-        let r = RECT {
-            left: 1920,
-            top: 0,
-            right: 3840,
-            bottom: 1080,
-        };
-        let client = screen_to_client_rect(r, 100, 50);
-        assert_eq!(client.left, 1820);
-        assert_eq!(client.top, -50);
-        assert_eq!(client.right, 3740);
-        assert_eq!(client.bottom, 1030);
-    }
-
-    #[test]
-    fn lay_out_records_target_rect_in_client_space() {
-        // origin offset must be subtracted from every target rect so the
-        // leader painter doesn't have to know about virtual-desktop coords.
-        let laid = lay_out_estimated(&[hint(150, 250, 60, 40, "a")], &element_style(), 100, 200);
-        assert_eq!(laid[0].target_rect.left, 50);
-        assert_eq!(laid[0].target_rect.top, 50);
-        assert_eq!(laid[0].target_rect.right, 110);
-        assert_eq!(laid[0].target_rect.bottom, 90);
-    }
-}
-
-#[cfg(test)]
 mod callout_tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{SM_CXSCREEN, SM_CYSCREEN};
 
     fn style() -> HintStyle {
         HintStyle::elements()
     }
 
-    fn hint(x: i32, y: i32, w: i32, h: i32, label: &str) -> Hint {
-        Hint {
-            bounds: Bounds {
-                x,
-                y,
-                width: w,
-                height: h,
-            },
-            label: label.to_string(),
-            extra: None,
-        }
-    }
-
-    fn body_w(r: &RECT) -> i32 {
-        r.right - r.left
-    }
-
-    /// Tip of a laid callout's tail, in client coords.
-    fn tip(h: &LaidHint) -> POINT {
-        let t = h.tail.expect("callout has a tail");
-        let g = style().callout_geom();
-        let b = &h.badge_rect;
-        match t.dir {
-            TailDir::Up => POINT {
-                x: b.left + t.offset,
-                y: b.top - g.tail_h,
-            },
-            TailDir::Down => POINT {
-                x: b.left + t.offset,
-                y: b.bottom + g.tail_h,
-            },
-            TailDir::Left => POINT {
-                x: b.left - g.tail_h,
-                y: b.top + t.offset,
-            },
-            TailDir::Right => POINT {
-                x: b.right + g.tail_h,
-                y: b.top + t.offset,
-            },
-        }
-    }
-
-    /// Body plus tail, as `lay_out` reserves it.
-    fn bbox(h: &LaidHint) -> RECT {
-        let g = style().callout_geom();
-        let mut r = h.badge_rect;
-        match h.tail.map(|t| t.dir) {
-            Some(TailDir::Up) => r.top -= g.tail_h,
-            Some(TailDir::Down) => r.bottom += g.tail_h,
-            Some(TailDir::Left) => r.left -= g.tail_h,
-            Some(TailDir::Right) => r.right += g.tail_h,
-            None => {}
-        }
-        r
-    }
-
-    fn assert_no_overlap(laid: &[LaidHint]) {
-        for (i, a) in laid.iter().enumerate() {
-            for b in &laid[i + 1..] {
-                assert!(
-                    !rects_intersect(&bbox(a), &bbox(b)),
-                    "callouts for {} and {} overlap",
-                    a.label,
-                    b.label
-                );
-            }
-        }
-    }
-
     #[test]
     fn elements_default_to_callout_and_windows_to_rect() {
-        assert_eq!(HintStyle::elements().shape, BadgeShape::Callout);
-        assert_eq!(HintStyle::windows().shape, BadgeShape::Rect);
+        assert_eq!(HintStyle::elements().layout.shape, BadgeShape::Callout);
+        assert_eq!(HintStyle::windows().layout.shape, BadgeShape::Rect);
     }
 
     #[test]
@@ -3072,13 +2017,16 @@ mod callout_tests {
             shape: "rect".into(),
             ..Default::default()
         };
-        assert_eq!(HintStyle::elements_from_config(&c).shape, BadgeShape::Rect);
+        assert_eq!(
+            HintStyle::elements_from_config(&c).layout.shape,
+            BadgeShape::Rect
+        );
         let c = crate::config::BadgeColors {
             shape: "Callout".into(),
             ..Default::default()
         };
         assert_eq!(
-            HintStyle::windows_from_config(&c).shape,
+            HintStyle::windows_from_config(&c).layout.shape,
             BadgeShape::Callout
         );
         let c = crate::config::BadgeColors {
@@ -3086,186 +2034,13 @@ mod callout_tests {
             ..Default::default()
         };
         assert_eq!(
-            HintStyle::elements_from_config(&c).shape,
+            HintStyle::elements_from_config(&c).layout.shape,
             BadgeShape::Callout
         );
     }
 
-    #[test]
-    fn single_callout_sits_below_cutting_into_bottom_centre() {
-        let g = style().callout_geom();
-        assert!(g.cut_in > 0);
-        let laid = lay_out_estimated(&[hint(400, 300, 60, 30, "a")], &style(), 0, 0);
-        let h = &laid[0];
-        let t = h.tail.expect("tail");
-        assert_eq!(t.dir, TailDir::Up);
-        assert_eq!(t.offset, body_w(&h.badge_rect) / 2, "centred");
-        assert_eq!(h.badge_rect.top, 330 - g.cut_in + g.tail_h);
-        assert_eq!(
-            tip(h),
-            POINT {
-                x: 430,
-                y: 330 - g.cut_in
-            }
-        );
-    }
-
-    #[test]
-    fn cut_in_is_capped_for_tiny_elements() {
-        // A 6px-tall control: the tip may reach at most 2px inside.
-        let laid = lay_out_estimated(&[hint(400, 300, 60, 6, "a")], &style(), 0, 0);
-        assert_eq!(tip(&laid[0]), POINT { x: 430, y: 304 });
-    }
-
-    #[test]
-    fn callout_flips_above_at_monitor_bottom() {
-        let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        let g = style().callout_geom();
-        let laid = lay_out_estimated(&[hint(400, sh - 30, 60, 30, "a")], &style(), 0, 0);
-        let h = &laid[0];
-        assert_eq!(h.tail.map(|t| t.dir), Some(TailDir::Down));
-        assert_eq!(h.badge_rect.bottom, sh - 30 + g.cut_in - g.tail_h);
-        assert_eq!(
-            tip(h),
-            POINT {
-                x: 430,
-                y: sh - 30 + g.cut_in
-            }
-        );
-    }
-
-    #[test]
-    fn callout_slides_at_monitor_left_edge_and_keeps_aim() {
-        // Centre x == inner: a centred body would cross x = 0, but
-        // sliding so the tip sits at the body's inner left edge fits.
-        let g = style().callout_geom();
-        let inner = g.inner();
-        let laid = lay_out_estimated(&[hint(0, 300, 2 * inner, 30, "a")], &style(), 0, 0);
-        let h = &laid[0];
-        let t = h.tail.expect("tail");
-        assert_eq!(t.dir, TailDir::Up);
-        assert_eq!(t.offset, inner);
-        assert_eq!(h.badge_rect.left, 0);
-        assert_eq!(
-            tip(h),
-            POINT {
-                x: inner,
-                y: 330 - g.cut_in
-            }
-        );
-    }
-
-    #[test]
-    fn crowded_row_keeps_every_tail_aimed_without_overlap() {
-        // Three buttons spaced so the first takes "below", the second
-        // "above", and the third collides with both centred spots but
-        // fits once slid sideways.
-        let g = style().callout_geom();
-        let glyph_w = ((style().font_height as f32) * 0.62) as i32;
-        let w = g.body_width(2 * glyph_w);
-        let d = (w / 2 + g.inner() + 1) / 2;
-        assert!(2 * d < w, "spacing must still collide when centred");
-        let hints: Vec<Hint> = (0..3)
-            .map(|i| hint(400 + i * d, 300, 16, 16, &format!("a{i}")))
-            .collect();
-        let laid = lay_out_estimated(&hints, &style(), 0, 0);
-        assert_no_overlap(&laid);
-        let cut = g.cut_in.min(16 / 3);
-        for (h, src) in laid.iter().zip(&hints) {
-            let p = tip(h);
-            let cx = src.bounds.x + src.bounds.width / 2;
-            match h.tail.unwrap().dir {
-                TailDir::Up => assert_eq!(
-                    p,
-                    POINT {
-                        x: cx,
-                        y: 316 - cut
-                    }
-                ),
-                TailDir::Down => assert_eq!(
-                    p,
-                    POINT {
-                        x: cx,
-                        y: 300 + cut
-                    }
-                ),
-                _ => {}
-            }
-        }
-        assert!(
-            laid.iter()
-                .any(|h| h.tail.unwrap().offset != body_w(&h.badge_rect) / 2),
-            "at least one callout had to slide"
-        );
-    }
-
-    #[test]
-    fn short_list_rows_fall_back_to_side_callouts() {
-        // Rows shorter than a callout: below/above run out quickly, so
-        // later rows point sideways at their row.
-        let g = style().callout_geom();
-        let hints: Vec<Hint> = (0..3)
-            .map(|i| hint(300, 300 + i * 10, 200, 10, &format!("{i}")))
-            .collect();
-        let laid = lay_out_estimated(&hints, &style(), 0, 0);
-        assert_no_overlap(&laid);
-        assert_eq!(laid[0].tail.map(|t| t.dir), Some(TailDir::Up));
-        let side: Vec<usize> = (0..3)
-            .filter(|&i| {
-                matches!(
-                    laid[i].tail.map(|t| t.dir),
-                    Some(TailDir::Left) | Some(TailDir::Right)
-                )
-            })
-            .collect();
-        assert!(!side.is_empty(), "some row needed a side callout");
-        for i in side {
-            let p = tip(&laid[i]);
-            assert_eq!(
-                p.y,
-                305 + 10 * i as i32,
-                "aims at the row's vertical centre"
-            );
-            assert!(
-                p.x == 300 + g.cut_in || p.x == 500 - g.cut_in,
-                "tip cuts into the row's near edge, got {}",
-                p.x
-            );
-        }
-    }
-
-    #[test]
-    fn hints_with_extra_text_keep_rect_layout() {
-        let mut h = hint(400, 300, 60, 30, "a");
-        h.extra = Some("title".into());
-        let laid = lay_out_estimated(&[h], &style(), 0, 0);
-        assert!(laid[0].tail.is_none());
-        assert!(!laid[0].callout, "drawn (and outlined) as a rect badge");
-        assert!(laid[0].extra_rect.is_some());
-    }
-
-    #[test]
-    fn layout_works_on_any_primary_monitor_size() {
-        // Smoke test: a scattered grid lays out with no overlaps.
-        let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let hints: Vec<Hint> = (0..60)
-            .map(|i| {
-                hint(
-                    (i % 10) * (sw / 10),
-                    100 + (i / 10) * 40,
-                    30,
-                    20,
-                    &format!("{i}"),
-                )
-            })
-            .collect();
-        let laid = lay_out_estimated(&hints, &style(), 0, 0);
-        let tailed: Vec<LaidHint> = laid.into_iter().filter(|h| h.tail.is_some()).collect();
-        assert_no_overlap(&tailed);
-    }
-
     fn sprite(tail: Option<Tail>) -> Sprite {
-        let g = style().callout_geom();
+        let g = style().layout.callout_geom();
         build_callout_sprite(
             24,
             g.body_h,
@@ -3283,7 +2058,7 @@ mod callout_tests {
 
     #[test]
     fn sprite_is_opaque_inside_and_clear_outside() {
-        let g = style().callout_geom();
+        let g = style().layout.callout_geom();
         let s = sprite(Some(Tail {
             dir: TailDir::Up,
             offset: 12,
@@ -3332,7 +2107,7 @@ mod callout_tests {
         let mut buf = vec![0u8; 4 * 4 * 4];
         unsafe {
             put_pixel_argb(buf.as_mut_ptr(), 4, 4, 0, 0, premul(yellow, 255));
-            let r = RECT {
+            let r = Rect {
                 left: 1,
                 top: 1,
                 right: 2,
@@ -3353,14 +2128,14 @@ mod callout_tests {
         let hint = |callout: bool| LaidHint {
             label: "a".into(),
             extra: None,
-            badge_rect: RECT {
+            badge_rect: Rect {
                 left: 2,
                 top: 2,
                 right: 10,
                 bottom: 8,
             },
             extra_rect: None,
-            target_rect: RECT {
+            target_rect: Rect {
                 left: 1,
                 top: 1,
                 right: 30,
@@ -3371,8 +2146,9 @@ mod callout_tests {
         };
         let outline_at_corner = |callout: bool| {
             let mut text = LabelText::new();
-            let state =
-                unsafe { OverlayState::new(Vec::new(), HintStyle::elements(), 0, 0, &mut text) };
+            let state = unsafe {
+                OverlayState::new(Vec::new(), HintStyle::elements(), 0, 0, &[], &mut text)
+            };
             let mut buf = vec![0u8; 32 * 32 * 4];
             unsafe { state.draw_leader_dib(buf.as_mut_ptr(), 32, 32, &hint(callout)) };
             // Bottom-right corner of the target frame, away from any arrow.
@@ -3389,7 +2165,7 @@ mod callout_tests {
 
     #[test]
     fn sprite_has_soft_shadow_below_body() {
-        let g = style().callout_geom();
+        let g = style().layout.callout_geom();
         let s = sprite(None);
         let below = pixel(&s, s.body_x + 12, s.body_y + g.body_h + 1);
         assert!(
@@ -3413,7 +2189,7 @@ mod callout_tests {
         }
         // Body centre is the sprite's yellow (B=0, R=255 for #FFE500),
         // not the blue background.
-        let mid_row = 2 + s.body_y + style().callout_geom().body_h / 2;
+        let mid_row = 2 + s.body_y + style().layout.callout_geom().body_h / 2;
         let i = ((mid_row * w + 2 + s.body_x + 12) * 4) as usize;
         assert!(buf[i] < 20, "blue channel, got {}", buf[i]);
         assert!(buf[i + 2] > 200, "red channel");
@@ -3439,7 +2215,7 @@ mod callout_tests {
 
     #[test]
     fn sprite_opacity_scales_alpha_and_stays_premultiplied() {
-        let g = style().callout_geom();
+        let g = style().layout.callout_geom();
         let full = sprite(None);
         let half = build_callout_sprite(
             24,
@@ -3492,137 +2268,5 @@ mod callout_tests {
         assert_eq!(&buf[0..4], &[255; 4]);
         assert_eq!(&buf[32..36], &[255; 4]);
         assert_eq!(&buf[8..12], &[0; 4]);
-    }
-}
-
-#[cfg(test)]
-mod spatial_grid_tests {
-    use super::*;
-
-    fn r(l: i32, t: i32, w: i32, h: i32) -> RECT {
-        RECT {
-            left: l,
-            top: t,
-            right: l + w,
-            bottom: t + h,
-        }
-    }
-
-    #[test]
-    fn empty_grid_reports_no_collision() {
-        let grid = SpatialGrid::with_capacity(0);
-        let placed: Vec<RECT> = Vec::new();
-        assert!(!grid.any_intersects(&r(0, 0, 50, 20), &placed));
-    }
-
-    #[test]
-    fn detects_collision_within_same_cell() {
-        let mut grid = SpatialGrid::with_capacity(2);
-        let placed = vec![r(0, 0, 30, 30)];
-        grid.insert(0, &placed[0]);
-        // Candidate overlaps placed[0] inside the same 64-px cell.
-        assert!(grid.any_intersects(&r(10, 10, 20, 20), &placed));
-    }
-
-    #[test]
-    fn ignores_rect_in_unrelated_cell() {
-        let mut grid = SpatialGrid::with_capacity(2);
-        let placed = vec![r(0, 0, 20, 20)];
-        grid.insert(0, &placed[0]);
-        // Candidate at (500, 500) — far away, no shared cell.
-        assert!(!grid.any_intersects(&r(500, 500, 20, 20), &placed));
-    }
-
-    #[test]
-    fn dedupes_rects_spanning_multiple_cells() {
-        // A wide rect spans cells (0,0) and (1,0). The candidate also
-        // spans both cells — without dedupe we'd test the placed rect
-        // twice. Correctness is unaffected, but the test pins the
-        // optimization in place via a side-channel: a degenerate
-        // candidate that fits between two large rects must not falsely
-        // report collision because of double-visiting.
-        let mut grid = SpatialGrid::with_capacity(2);
-        let placed = vec![r(0, 0, 100, 20), r(0, 100, 100, 20)];
-        for (i, rect) in placed.iter().enumerate() {
-            grid.insert(i, rect);
-        }
-        // Candidate sits in the gap between the two placed rects but
-        // spans the same horizontal cells.
-        assert!(!grid.any_intersects(&r(20, 40, 60, 20), &placed));
-    }
-
-    #[test]
-    fn handles_negative_coordinates() {
-        // Multi-monitor setups with the primary in the middle put the
-        // virtual desktop's leftmost monitor at negative client coords.
-        let mut grid = SpatialGrid::with_capacity(2);
-        let placed = vec![r(-100, -50, 40, 40)];
-        grid.insert(0, &placed[0]);
-        assert!(grid.any_intersects(&r(-90, -40, 20, 20), &placed));
-        assert!(!grid.any_intersects(&r(200, 200, 20, 20), &placed));
-    }
-}
-
-#[cfg(test)]
-mod leader_tests {
-    use super::*;
-
-    fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
-        RECT {
-            left: l,
-            top: t,
-            right: r,
-            bottom: b,
-        }
-    }
-
-    #[test]
-    fn endpoints_for_badge_above_target_meet_at_facing_edges() {
-        // Badge sits directly above the element with a vertical gap.
-        let badge = rect(100, 50, 140, 70);
-        let target = rect(100, 100, 200, 200);
-        let (start, end) = leader_endpoints(&badge, &target);
-        // Start should leave the bottom of the badge…
-        assert_eq!(start.y, 70);
-        // …and land on the top of the target.
-        assert_eq!(end.y, 100);
-        // X stays inside the horizontal overlap.
-        assert!(start.x >= 100 && start.x <= 140);
-        assert!(end.x >= 100 && end.x <= 140);
-    }
-
-    #[test]
-    fn endpoints_for_badge_inside_target_collapse_axes() {
-        // Badge sits in the top-left of the target — overlapping on both
-        // axes. The painter skips drawing in this case, but
-        // `leader_endpoints` should still return non-degenerate points
-        // for any caller that asks (no panics, in particular).
-        let badge = rect(100, 100, 140, 120);
-        let target = rect(100, 100, 300, 300);
-        let (start, end) = leader_endpoints(&badge, &target);
-        // Both x and y axes overlap, so start == end (zero-length line).
-        assert_eq!(start.x, end.x);
-        assert_eq!(start.y, end.y);
-    }
-
-    #[test]
-    fn arrowhead_tip_lands_on_end_point() {
-        let start = POINT { x: 0, y: 0 };
-        let end = POINT { x: 100, y: 0 };
-        let head = arrowhead_polygon(start, end);
-        assert_eq!(head[0].x, 100);
-        assert_eq!(head[0].y, 0);
-        // The other two points form the back of the triangle, behind the tip.
-        assert!(head[1].x < 100);
-        assert!(head[2].x < 100);
-    }
-
-    #[test]
-    fn arrowhead_for_diagonal_keeps_tip_at_end() {
-        let start = POINT { x: 0, y: 0 };
-        let end = POINT { x: 30, y: 40 };
-        let head = arrowhead_polygon(start, end);
-        assert_eq!(head[0].x, 30);
-        assert_eq!(head[0].y, 40);
     }
 }
