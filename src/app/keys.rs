@@ -138,6 +138,13 @@ impl PickFilter {
         !self.swallowed.is_empty()
     }
 
+    /// The keys whose press was taken and whose release hasn't come yet.
+    /// A pick that starts while this one drains seeds them, so their
+    /// repeats and releases stay taken.
+    pub fn taken_keys(&self) -> Vec<Key> {
+        self.swallowed.iter().copied().collect()
+    }
+
     /// Decide what to do with one key event.
     pub fn on_key(&mut self, ev: KeyEvent, phase: Phase) -> (Verdict, Option<Emit>) {
         if ev.key.is_modifier() {
@@ -357,6 +364,30 @@ mod tests {
         );
         assert_eq!(r.release(Key::Named(NamedKey::F(10))), (SWALLOW, None));
         assert!(!r.f.holding());
+    }
+
+    #[test]
+    fn a_label_key_still_down_stays_taken_in_the_next_pick() {
+        // The label is typed and the pick ends while `f` is down; a
+        // re-search starts a new pick that seeds the old one's taken
+        // keys, so its repeats and release don't reach the app.
+        let mut old = Rig::clean();
+        old.phase = Phase::Picking;
+        old.press(letter('f'));
+        old.f.exit();
+        assert_eq!(old.f.taken_keys(), vec![letter('f')]);
+        let mut new = Rig::clean();
+        for key in old.f.taken_keys() {
+            new.t.track(key, true);
+            new.f.seed_held_key(key);
+        }
+        assert_eq!(
+            new.press(letter('f')),
+            (SWALLOW, None),
+            "repeat while searching"
+        );
+        assert_eq!(new.release(letter('f')), (SWALLOW, None));
+        assert!(new.f.taken_keys().is_empty());
     }
 
     #[test]

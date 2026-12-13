@@ -151,7 +151,7 @@ milestones. Attributes:
 | `overlay_state` | Laying out and preparing the hints. | `n` |
 | `render` | Drawing the first frame and handing it to Windows. | |
 | `show` | Showing the overlay without taking focus (schema 1–2: `show_focus`, which also took keyboard focus). `activated`: it took focus anyway, for an elevated target. | `activated` |
-| `perform` | Running the chosen action, on the worker thread. `precheck`: the check before acting (`ok`; `moved`: moved but acted on, since its labels came from a search for this pick; `gone` / `moved`: not acted on, with `ok` false and the pick searching again; `skipped`). Window picks don't record it. | `action`, `queue_us`, `invoke_path`, `precheck`, `ok` |
+| `perform` | Running the chosen action, on the worker thread. `precheck`: the check before acting. `ok`: where its label was. `moved_acted`: moved, but acted on, since its labels came from a search for this pick. `gone`, `moved`: not acted on (`ok` false; the pick searches again, or gives up after 2). `skipped`: not checked. Window picks don't record it. | `action`, `queue_us`, `invoke_path`, `precheck`, `ok` |
 
 Span names and attributes may change as the code changes (bump `schema`
 when one is renamed or removed). The milestones below are the stable

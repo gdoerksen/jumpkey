@@ -125,7 +125,8 @@ pub enum StaleReason {
 }
 
 impl StaleReason {
-    /// Telemetry `precheck` value.
+    /// Telemetry `precheck` value when the element wasn't acted on
+    /// (a moved element that was acted on records `moved_acted`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Gone => "gone",

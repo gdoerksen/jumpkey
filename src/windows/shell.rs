@@ -275,6 +275,9 @@ pub struct Shell {
     input: InputThread,
     /// The live pick's input, from its search until its labels close.
     pick_input: Option<PickHook>,
+    /// The pick `pick_input` belongs to. An older pick ending (its
+    /// action replied after a new pick started) must not drop it.
+    pick_input_req: Option<ReqId>,
     /// The live pick's target is elevated (the hooks can't see its
     /// keys), so its overlay takes focus. Set when its search starts.
     activate_overlay: bool,
@@ -314,6 +317,7 @@ impl Shell {
             uia,
             input,
             pick_input: None,
+            pick_input_req: None,
             activate_overlay: false,
             pick_target: HWND::default(),
             input_qpc: None,
@@ -527,6 +531,14 @@ impl Shell {
         }
     }
 
+    /// End `req`'s pick input, if the current one is its.
+    fn drop_pick_input(&mut self, req: ReqId) {
+        if self.pick_input_req == Some(req) {
+            self.pick_input = None;
+            self.pick_input_req = None;
+        }
+    }
+
     fn begin_search(&mut self, req: Request) -> Option<Event<Handles>> {
         // A re-search (the picked element was stale) continues its
         // pick's trace; a new pick takes the one `command_for` began.
@@ -555,6 +567,7 @@ impl Shell {
         // Keys come from the hook from now on (Esc and the hotkeys while
         // searching; every key once labels show).
         self.pick_input = None;
+        self.pick_input_req = None;
         // The window the pick is for: the one captured in the context
         // (element picks, so a re-search watches the same window as the
         // first search; and a window pick replacing a pick on an
@@ -586,6 +599,7 @@ impl Shell {
             Ok(hook) => {
                 trace.hook_installed(hook.install_us());
                 self.pick_input = Some(hook);
+                self.pick_input_req = Some(req.id);
             }
             Err(e) => {
                 // An element search's reply then finds no live request
@@ -671,14 +685,15 @@ impl Shell {
 
     fn end_pick(&mut self, summary: PickSummary) {
         // Before any notification (a modal box): the hook stays only
-        // until the keys the pick took are released.
-        self.pick_input = None;
+        // until the keys the pick took are released. Only this pick's
+        // own: another may have started while its action ran.
+        self.drop_pick_input(summary.req);
         let trace = self.traces.remove(&summary.req);
         {
             let _e = trace.as_ref().map(PickTrace::enter);
             match &summary.end {
                 PickEnd::Done(Outcome::Done(path)) => tracing::info!(?path, "pick done"),
-                PickEnd::Done(Outcome::Stale(reason)) if summary.gave_up_stale() => {
+                PickEnd::Done(Outcome::Stale(reason)) if summary.gave_up => {
                     tracing::warn!(
                         ?reason,
                         researches = summary.researches,
@@ -966,8 +981,12 @@ impl Ports<Handles> for Shell {
                     tel_event!("key_complete");
                 }
                 self.overlay.hide();
-                // The pick's keys are done (acting, or over).
-                self.pick_input = None;
+                // The pick's keys are done (acting, or over). Inline, not
+                // `drop_pick_input`: the trace above borrows `self.traces`.
+                if self.pick_input_req == Some(req) {
+                    self.pick_input = None;
+                    self.pick_input_req = None;
+                }
                 None
             }
             Effect::Perform {

@@ -1153,58 +1153,94 @@ fn mover(rig: &mut Rig, s: &BTreeMap<String, String>) -> Result<(String, [i32; 4
 /// the check before acting finds it moved, so jumpkey searches again
 /// (without the cache) and shows fresh labels, and the mover's new
 /// label clicks it (issue #22, roadmap step 6 PR 5).
+///
+/// The second press must come within jumpkey's cache lifetime (500 ms)
+/// of the first; an attempt that can't is retried, not failed.
 fn precheck_moved(rig: &mut Rig) -> CaseResult {
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        match precheck_moved_once(rig)? {
+            Some(result) => {
+                return Ok(result.map(|d| {
+                    if attempt > 1 {
+                        format!("attempt {attempt}{d}")
+                    } else {
+                        d
+                    }
+                }))
+            }
+            None => cleanup(rig)?,
+        }
+    }
+    fail!("{ATTEMPTS} attempts: never pressed again within the cache lifetime")
+}
+
+/// Latest the second press may go, after the first, to be served from
+/// the cache (its lifetime is 500 ms from the first search's start).
+const SECOND_PRESS_BY: Duration = Duration::from_millis(380);
+
+/// `fail!` for [`precheck_moved_once`]: a finished, failed attempt.
+macro_rules! attempt_fail {
+    ($($t:tt)*) => { return Ok(Some(Err(format!($($t)*)))) };
+}
+
+/// One attempt; `None` when the second press couldn't go in time.
+fn precheck_moved_once(rig: &mut Rig) -> Result<Option<std::result::Result<String, String>>> {
     let s0 = ready_page(rig)?;
     let (pos0, old) = mover(rig, &s0)?;
     // Fill the cache with a search, closed at once.
+    let started = std::time::Instant::now();
     let Some(first) = press_and_show(rig, &rig.element.clone())? else {
-        fail!("no overlay (first press)");
+        attempt_fail!("no overlay (first press)");
     };
     rig.labels.next(Duration::from_secs(1));
     input::tap_escape()?;
     if !wait_hidden(rig, first, HIDE_TIMEOUT) {
-        fail!("first overlay still showing after Esc");
+        attempt_fail!("first overlay still showing after Esc");
     }
     // Move the mover, then press again inside the cache's lifetime.
     tap_char('m')?;
     let Some(new) = wait_moved(rig, &pos0, Duration::from_millis(300)) else {
-        fail!("the mover didn't move");
+        attempt_fail!("the mover didn't move");
     };
+    if started.elapsed() > SECOND_PRESS_BY {
+        return Ok(None);
+    }
     if press_and_show(rig, &rig.element.clone())?.is_none() {
-        fail!("no overlay (second press)");
+        attempt_fail!("no overlay (second press)");
     }
     let Some(labels) = rig.labels.next(Duration::from_secs(1)) else {
-        fail!("no labels line (second press)");
+        attempt_fail!("no labels line (second press)");
     };
     let Some(label) = label_for(&labels, old) else {
-        fail!("second press wasn't served from the cache (no label at the old place)");
+        attempt_fail!("second press wasn't served from the cache (no label at the old place)");
     };
     input::type_text(&label)?;
     // Not acted on: fresh labels instead, the mover at its new place.
     let Some(fresh) = rig.labels.next(SHOW_TIMEOUT) else {
         let s = page_state(rig.target.hwnd);
-        fail!(
+        attempt_fail!(
             "no fresh labels after the stale label (last={:?})",
             s.get("last")
         );
     };
     if num(&page_state(rig.target.hwnd), "n") != num(&s0, "n") {
-        fail!("the stale label acted");
+        attempt_fail!("the stale label acted");
     }
     let Some(label) = label_for(&fresh, new) else {
-        fail!("fresh labels have no label at the mover's new place");
+        attempt_fail!("fresh labels have no label at the mover's new place");
     };
     input::type_text(&label)?;
     let Some(s1) = wait_action(rig.target.hwnd, num(&s0, "n"), HIDE_TIMEOUT) else {
-        fail!("no action after the fresh label");
+        attempt_fail!("no action after the fresh label");
     };
     if s1.get("last").map(String::as_str) != Some("click:mover") {
-        fail!("wrong action: {:?}", s1.get("last"));
+        attempt_fail!("wrong action: {:?}", s1.get("last"));
     }
     if num(&s1, "keys") != num(&s0, "keys") {
-        fail!("key(s) leaked into the page");
+        attempt_fail!("key(s) leaked into the page");
     }
-    Ok(Ok(String::new()))
+    Ok(Some(Ok(String::new())))
 }
 
 /// Labels from a fresh search over an element that moves while they

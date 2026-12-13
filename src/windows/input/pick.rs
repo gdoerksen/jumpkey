@@ -144,7 +144,11 @@ impl Setup {
     /// Build the pick from the keys held right now. Called after the
     /// hooks are in and before the thread pumps again (see
     /// `scroll::Setup::into_state`).
-    pub(super) fn into_state(self) -> PickState {
+    ///
+    /// `carried`: keys the previous pick took that may still be down
+    /// (the label key, when a stale element's re-search starts a few ms
+    /// after it was typed); those still down stay taken.
+    pub(super) fn into_state(self, carried: &[Key]) -> PickState {
         let held = held_mods();
         let mut tracker = KeyTracker::new();
         let mut filter = PickFilter::new(self.chords, held);
@@ -173,6 +177,12 @@ impl Setup {
             if is_key_down(chord.key) {
                 tracker.track(chord.key, true);
                 filter.seed_held_key(chord.key);
+            }
+        }
+        for &key in carried {
+            if is_key_down(key) {
+                tracker.track(key, true);
+                filter.seed_held_key(key);
             }
         }
         PickState {
@@ -259,6 +269,11 @@ impl PickState {
         self.ended = true;
         self.filter.exit();
         !self.filter.holding()
+    }
+
+    /// Keys this pick took whose release hasn't come yet.
+    pub(super) fn taken_keys(&self) -> Vec<Key> {
+        self.filter.taken_keys()
     }
 
     /// True once ended and every taken key is up.

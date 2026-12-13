@@ -908,7 +908,7 @@ impl ElementSource for WindowsBackend {
                 }
                 // Labels from a fresh search: still the element picked.
                 Err(StaleReason::Moved) if check == PreCheck::Exists => {
-                    tel_record_current!("precheck", "moved");
+                    tel_record_current!("precheck", "moved_acted");
                     tracing::debug!(?id, "picked element moved; acting on it");
                 }
                 Err(reason) => {

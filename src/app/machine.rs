@@ -289,6 +289,10 @@ pub struct PickSummary {
     pub modifier: Option<PickModifier>,
     /// Searches run again after the picked element went stale.
     pub researches: u32,
+    /// The element was still stale after the last search the pick may
+    /// run, and the pick was still the user's current one: the user is
+    /// told, since nothing happened.
+    pub gave_up: bool,
 }
 
 impl PickSummary {
@@ -303,13 +307,8 @@ impl PickSummary {
             backspaces: 0,
             modifier: None,
             researches: req.researches,
+            gave_up: false,
         }
-    }
-
-    /// The element was stale on the last search the pick may run: the
-    /// user is told, since nothing happened.
-    pub fn gave_up_stale(&self) -> bool {
-        matches!(self.end, PickEnd::Done(Outcome::Stale(_))) && self.researches >= MAX_RESEARCHES
     }
 }
 
@@ -732,7 +731,13 @@ impl<H> Machine<H> {
             out.push(Effect::BeginSearch(again));
             return;
         }
-        out.push(Effect::EndPick(running.end(PickEnd::Done(outcome))));
+        // Still stale here while current means out of tries. A pick the
+        // user has left behind ends quietly.
+        let gave_up = current && matches!(outcome, Outcome::Stale(_));
+        out.push(Effect::EndPick(PickSummary {
+            gave_up,
+            ..running.end(PickEnd::Done(outcome))
+        }));
     }
 }
 
@@ -1253,7 +1258,7 @@ pub(crate) mod tests {
         let s = r.summary();
         assert_eq!(s.researches, 1);
         assert_eq!(s.keys, 2, "keys typed before the re-search count too");
-        assert!(!s.gave_up_stale());
+        assert!(!s.gave_up);
     }
 
     #[test]
@@ -1275,7 +1280,7 @@ pub(crate) mod tests {
         let s = r.summary();
         assert_eq!(s.end, PickEnd::Done(Outcome::Stale(StaleReason::Moved)));
         assert_eq!(s.researches, MAX_RESEARCHES);
-        assert!(s.gave_up_stale(), "the user is told");
+        assert!(s.gave_up, "the user is told");
         assert_eq!(r.m.state_name(), "idle");
     }
 
@@ -1307,10 +1312,7 @@ pub(crate) mod tests {
         r.input(key('a'));
         r.pick(PickKind::Element);
         assert_eq!(r.stale(1, StaleReason::Gone), ["end#1 picked"]);
-        assert!(
-            !r.summary().gave_up_stale(),
-            "no message for a pick left behind"
-        );
+        assert!(!r.summary().gave_up, "no message for a pick left behind");
         assert_eq!(r.m.live_request(), Some(ReqId(2)), "the new pick goes on");
     }
 

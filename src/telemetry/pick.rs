@@ -318,6 +318,7 @@ mod tests {
             backspaces: 1,
             modifier: Some(PickModifier::None),
             researches: 1,
+            gave_up: false,
         };
         let lines = capture(|| {
             note_message(WM_HOTKEY, unsafe { GetTickCount() });
