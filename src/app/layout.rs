@@ -1710,12 +1710,12 @@ mod monitor_tests {
     }
 
     /// The owner's desk: a portrait monitor left of the primary, and a
-    /// 4K to the right.
+    /// 4K to the right, all top-aligned at y = 0.
     fn desk() -> Vec<Monitor> {
         vec![
             monitor(1, 0, 0, 3440, 1440),
-            monitor(2, -1050, -240, 1050, 1680),
-            monitor(3, 3440, -360, 3840, 2160),
+            monitor(2, -1050, 0, 1050, 1680),
+            monitor(3, 3440, 0, 3840, 2160),
         ]
     }
 
@@ -1792,7 +1792,7 @@ mod monitor_tests {
             hint(100, 100, 30, 20, "b"),
             hint(-500, 100, 30, 20, "c"),
         ];
-        let laid = lay_out_estimated(&hints, &LayoutStyle::elements(), -1050, -360, &desk());
+        let laid = lay_out_estimated(&hints, &LayoutStyle::elements(), -1050, 0, &desk());
         let labels: Vec<&str> = laid.iter().map(|h| h.label.as_str()).collect();
         assert_eq!(labels, ["a", "b", "c"]);
     }
