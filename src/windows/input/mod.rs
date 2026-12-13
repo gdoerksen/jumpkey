@@ -354,7 +354,15 @@ fn handle(req: Request) {
             let _ = done.send(enter(mode, || Mode::Scroll(setup.into_state())));
         }
         Request::EnterPick { mode, setup, done } => {
-            let _ = done.send(enter(mode, || Mode::Pick(setup.into_state())));
+            // A pick still draining (its keys not all up) hands over the
+            // keys it took, so the new pick keeps taking their repeats
+            // and releases instead of passing them to the app.
+            let carried = with_mode(|m| match m {
+                Mode::Pick(p) => p.taken_keys(),
+                Mode::Scroll(_) => Vec::new(),
+            })
+            .unwrap_or_default();
+            let _ = done.send(enter(mode, || Mode::Pick(setup.into_state(&carried))));
         }
         Request::Scroll { mode, cmd } => {
             if current_mode() == Some(mode) {

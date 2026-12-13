@@ -6,9 +6,10 @@
 //! action landed on B's control with the same number. These tests run a
 //! fake source through [`get_or_walk`] with a mock clock, in the same
 //! shape as the Windows backend's active-window search, so the cache,
-//! the snapshot and the chosen element are the real ones. The last test
-//! runs the same reproduction through the state machine, the driver
-//! and the worker loop.
+//! the snapshot and the chosen element are the real ones. The last tests
+//! run the same reproduction, and the check before acting (a moved or
+//! vanished element, roadmap step 6 PR 5), through the state machine,
+//! the driver and the worker loop.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,7 +20,8 @@ use parking_lot::Mutex;
 
 use super::snapshot::{number_slots, Chosen, Snapshot};
 use super::source::{
-    ActionPath, ElementSource, Outcome, PickContext, PreCheck, SearchRequest, WindowRef,
+    still_there, ActionPath, ElementSource, Outcome, PickContext, PreCheck, SearchRequest,
+    StaleReason, WindowRef, MOVE_TOLERANCE_PX,
 };
 use crate::action::Action;
 use crate::cache::test_clock::MockClock;
@@ -95,6 +97,32 @@ impl FakeDesktop {
     fn walks(&self) -> usize {
         *self.walks.borrow()
     }
+
+    /// Where the button named `name` is now, if it still exists.
+    fn bounds_of(&self, name: &str) -> Option<Bounds> {
+        self.windows
+            .values()
+            .flatten()
+            .find(|(n, _)| *n == name)
+            .map(|&(_, x)| Bounds {
+                x,
+                y: 0,
+                width: 10,
+                height: 10,
+            })
+    }
+
+    /// Move (`Some(x)`) or remove (`None`) the button `name` in `window`.
+    fn change(&mut self, window: u64, name: &str, x: Option<i32>) {
+        let buttons = self.windows.get_mut(&WindowRef(window)).unwrap();
+        match x {
+            Some(x) => buttons
+                .iter_mut()
+                .filter(|(n, _)| *n == name)
+                .for_each(|b| b.1 = x),
+            None => buttons.retain(|(n, _)| *n != name),
+        }
+    }
 }
 
 impl ElementSource for FakeDesktop {
@@ -102,6 +130,10 @@ impl ElementSource for FakeDesktop {
 
     fn search(&mut self, req: &SearchRequest) -> anyhow::Result<Snapshot<Names>> {
         let window = req.ctx.target.expect("tests always have a target");
+        // As the Windows backend: a re-search never takes the cache.
+        if req.fresh {
+            self.cache.lock().invalidate(window.0);
+        }
         let (walk, used) = get_or_walk(&self.cache, window.0, Origin::Hotkey, || {
             Ok::<_, anyhow::Error>(self.walk(window))
         })?;
@@ -112,9 +144,17 @@ impl ElementSource for FakeDesktop {
         ))
     }
 
-    fn perform(&self, chosen: &Chosen<Names>, _: &Action, _: PreCheck) -> Outcome {
+    fn perform(&self, chosen: &Chosen<Names>, _: &Action, check: PreCheck) -> Outcome {
         match chosen.handle().get(chosen.slot()) {
             Some(name) => {
+                if check != PreCheck::Skip {
+                    let now = self.bounds_of(name);
+                    match still_there(chosen.element().bounds, now, MOVE_TOLERANCE_PX) {
+                        Err(StaleReason::Moved) if check == PreCheck::Exists => {}
+                        Err(reason) => return Outcome::Stale(reason),
+                        Ok(()) => {}
+                    }
+                }
                 self.performed.borrow_mut().push(name);
                 Outcome::Done(ActionPath::Invoke)
             }
@@ -130,6 +170,7 @@ fn req(window: u64) -> SearchRequest {
             target: Some(WindowRef(window)),
             ..PickContext::default()
         },
+        fresh: false,
     }
 }
 
@@ -208,6 +249,63 @@ fn a_sorted_cache_hit_acts_on_the_labelled_element() {
     }
 }
 
+/// Search `window` and pick label `index`, checking first.
+fn checked_pick(d: &mut FakeDesktop, search: SearchRequest, index: usize) -> (Outcome, bool) {
+    let snapshot = d.search(&search).unwrap();
+    let from_cache = snapshot.from_cache();
+    let check = PreCheck::for_labels(from_cache);
+    let chosen = snapshot.choose(index).unwrap();
+    (d.perform(&chosen, &Action::Invoke, check), from_cache)
+}
+
+#[test]
+fn a_moved_element_is_acted_on_when_its_labels_were_fresh() {
+    let mut d = desktop();
+    let snapshot = d.search(&req(A)).unwrap();
+    assert!(!snapshot.from_cache());
+    d.change(A, "a-cancel", Some(300));
+    let chosen = snapshot.choose(1).unwrap();
+    assert!(d
+        .perform(&chosen, &Action::Invoke, PreCheck::Exists)
+        .is_done());
+    assert_eq!(d.performed.borrow().last(), Some(&"a-cancel"));
+}
+
+#[test]
+fn a_moved_element_from_the_cache_is_stale_until_searched_afresh() {
+    let mut d = desktop();
+    pick(&mut d, A, 1);
+    d.change(A, "a-cancel", Some(300));
+    // Within the TTL: the cache serves the old position.
+    assert_eq!(
+        checked_pick(&mut d, req(A), 1),
+        (Outcome::Stale(StaleReason::Moved), true)
+    );
+    // The re-search skips the cache and sees the move.
+    let fresh = SearchRequest {
+        fresh: true,
+        ..req(A)
+    };
+    assert_eq!(
+        checked_pick(&mut d, fresh, 1),
+        (Outcome::Done(ActionPath::Invoke), false)
+    );
+    assert_eq!(d.performed.borrow().last(), Some(&"a-cancel"));
+}
+
+#[test]
+fn a_vanished_element_is_stale_whatever_the_labels() {
+    let mut d = desktop();
+    let snapshot = d.search(&req(A)).unwrap();
+    d.change(A, "a-help", None);
+    let chosen = snapshot.choose(2).unwrap();
+    assert_eq!(
+        d.perform(&chosen, &Action::Invoke, PreCheck::Exists),
+        Outcome::Stale(StaleReason::Gone)
+    );
+    assert_eq!(d.performed.borrow().len(), 0, "nothing was done");
+}
+
 #[test]
 fn a_prewarm_entry_is_never_served_to_a_pick() {
     // The pre-warm worker's entry for A holds different handles; the
@@ -268,12 +366,13 @@ mod through_the_machine {
                     req,
                     chosen,
                     action,
+                    check,
                     ..
                 } => self.run(Job::perform(
                     req,
                     chosen,
                     action,
-                    PreCheck::Skip,
+                    check,
                     tracing::Span::none(),
                 )),
                 Effect::EndPick(s) => {
@@ -317,5 +416,69 @@ mod through_the_machine {
             .iter()
             .all(|e| matches!(e, PickEnd::Done(o) if o.is_done())));
         assert_eq!(d.machine().state_name(), "idle");
+    }
+
+    /// Searches the fake desktop is asked for, by `fresh`.
+    fn ports() -> SyncPorts {
+        SyncPorts {
+            desktop: desktop(),
+            labeler: ReverseLabeler::default(),
+            ends: Vec::new(),
+            from_cache: Vec::new(),
+        }
+    }
+
+    fn press(d: &mut Driver<Names>, p: &mut SyncPorts, window: u64) {
+        d.handle(
+            Event::Command(Command::Pick {
+                kind: PickKind::Element,
+                search: req(window),
+            }),
+            p,
+        );
+    }
+
+    #[test]
+    fn cached_labels_on_a_moved_element_search_again_then_act() {
+        let mut d = Driver::new();
+        let mut p = ports();
+        press(&mut d, &mut p, A);
+        d.handle(Event::Input(key('a')), &mut p);
+        // The page moves a-help; the next press is served from the cache
+        // with the old position.
+        p.desktop.change(A, "a-help", Some(400));
+        press(&mut d, &mut p, A);
+        d.handle(Event::Input(key('a')), &mut p);
+        assert_eq!(
+            p.from_cache,
+            [false, true, false],
+            "stale, so searched again without the cache"
+        );
+        assert_eq!(d.machine().state_name(), "picking", "fresh labels show");
+        assert_eq!(p.ends.len(), 1);
+        // Labels go right to left: `a` is on a-help, now at 400.
+        d.handle(Event::Input(key('a')), &mut p);
+        assert_eq!(*p.desktop.performed.borrow(), ["a-help", "a-help"]);
+        assert_eq!(p.ends.len(), 2);
+        assert!(matches!(&p.ends[1], PickEnd::Done(o) if o.is_done()));
+        assert_eq!(p.desktop.walks(), 2);
+    }
+
+    #[test]
+    fn a_vanished_element_searches_again_and_shows_what_is_left() {
+        let mut d = Driver::new();
+        let mut p = ports();
+        press(&mut d, &mut p, A);
+        p.desktop.change(A, "a-help", None);
+        // `a` is on a-help (rightmost), which is gone: nothing is done,
+        // and fresh labels show the two buttons left.
+        d.handle(Event::Input(key('a')), &mut p);
+        assert!(p.desktop.performed.borrow().is_empty());
+        assert!(p.ends.is_empty(), "the pick goes on");
+        assert_eq!(d.machine().state_name(), "picking");
+        assert_eq!(p.from_cache, [false, false]);
+        assert_eq!(p.desktop.walks(), 2);
+        d.handle(Event::Input(key('a')), &mut p);
+        assert_eq!(*p.desktop.performed.borrow(), ["a-cancel"]);
     }
 }

@@ -90,7 +90,13 @@ def load_telemetry(path):
 
 
 def milestones(rec):
-    return {e["name"]: e["t_us"] for e in rec.get("events", [])}
+    # First occurrence: a pick that searched again after a stale element
+    # repeats enum_start ... key_complete, and the intervals describe
+    # the first round (hotkey -> first labels).
+    out = {}
+    for e in rec.get("events", []):
+        out.setdefault(e["name"], e["t_us"])
+    return out
 
 
 def hotkey_qpc(rec, qpc_hz):

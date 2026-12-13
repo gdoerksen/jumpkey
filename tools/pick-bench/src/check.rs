@@ -64,6 +64,8 @@ pub const CASES: &[&str] = &[
     "scroll-basic",
     "scroll-to-pick",
     "scroll-to-window-pick",
+    "precheck-moved",
+    "precheck-fresh-moved",
 ];
 
 const SHOW_TIMEOUT: Duration = Duration::from_secs(5);
@@ -342,6 +344,8 @@ fn run_case(rig: &mut Rig, case: &str, rep: usize) -> CaseResult {
         "menu-win32" => menu_win32(rig),
         "scroll-basic" => scroll_basic(rig, rep),
         "scroll-to-pick" => scroll_to_pick(rig),
+        "precheck-moved" => precheck_moved(rig),
+        "precheck-fresh-moved" => precheck_fresh_moved(rig),
         other => bail!("no such case {other}"),
     }
 }
@@ -1118,6 +1122,160 @@ fn menu_win32(rig: &mut Rig) -> CaseResult {
 // ---- labels file -------------------------------------------------------
 
 /// Reads the labels file jumpkey appends to, one pick per line.
+/// Tap a key the fixture page handles itself (`m`, `n`: move the mover).
+fn tap_char(c: char) -> Result<()> {
+    input::tap(input::vk_for_char(c).with_context(|| format!("no key types `{c}`"))?)
+}
+
+/// Wait until the fixture's mover is no longer at `pos0`; its new rect.
+fn wait_moved(rig: &mut Rig, pos0: &str, timeout: Duration) -> Option<[i32; 4]> {
+    let hwnd = rig.target.hwnd;
+    let moved = pump_until_every(timeout, Duration::from_millis(5), || {
+        page_state(hwnd).get("pos").is_some_and(|p| p != pos0)
+    });
+    if !moved {
+        return None;
+    }
+    rig.uia.rect_of_id(hwnd, "mover")
+}
+
+/// The mover's position field and rect.
+fn mover(rig: &mut Rig, s: &BTreeMap<String, String>) -> Result<(String, [i32; 4])> {
+    let pos = s.get("pos").cloned().unwrap_or_default();
+    let rect = rig
+        .uia
+        .rect_of_id(rig.target.hwnd, "mover")
+        .context("UI Automation can't find #mover on the fixture page")?;
+    Ok((pos, rect))
+}
+
+/// Labels served from the cache over an element that has moved since:
+/// the check before acting finds it moved, so jumpkey searches again
+/// (without the cache) and shows fresh labels, and the mover's new
+/// label clicks it (issue #22, roadmap step 6 PR 5).
+///
+/// The second press must come within jumpkey's cache lifetime (500 ms)
+/// of the first; an attempt that can't is retried, not failed.
+fn precheck_moved(rig: &mut Rig) -> CaseResult {
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        match precheck_moved_once(rig)? {
+            Some(result) => {
+                return Ok(result.map(|d| {
+                    if attempt > 1 {
+                        format!("attempt {attempt}{d}")
+                    } else {
+                        d
+                    }
+                }))
+            }
+            None => cleanup(rig)?,
+        }
+    }
+    fail!("{ATTEMPTS} attempts: never pressed again within the cache lifetime")
+}
+
+/// Latest the second press may go, after the first, to be served from
+/// the cache (its lifetime is 500 ms from the first search's start).
+const SECOND_PRESS_BY: Duration = Duration::from_millis(380);
+
+/// `fail!` for [`precheck_moved_once`]: a finished, failed attempt.
+macro_rules! attempt_fail {
+    ($($t:tt)*) => { return Ok(Some(Err(format!($($t)*)))) };
+}
+
+/// One attempt; `None` when the second press couldn't go in time.
+fn precheck_moved_once(rig: &mut Rig) -> Result<Option<std::result::Result<String, String>>> {
+    let s0 = ready_page(rig)?;
+    let (pos0, old) = mover(rig, &s0)?;
+    // Fill the cache with a search, closed at once.
+    let started = std::time::Instant::now();
+    let Some(first) = press_and_show(rig, &rig.element.clone())? else {
+        attempt_fail!("no overlay (first press)");
+    };
+    rig.labels.next(Duration::from_secs(1));
+    input::tap_escape()?;
+    if !wait_hidden(rig, first, HIDE_TIMEOUT) {
+        attempt_fail!("first overlay still showing after Esc");
+    }
+    // Move the mover, then press again inside the cache's lifetime.
+    tap_char('m')?;
+    let Some(new) = wait_moved(rig, &pos0, Duration::from_millis(300)) else {
+        attempt_fail!("the mover didn't move");
+    };
+    if started.elapsed() > SECOND_PRESS_BY {
+        return Ok(None);
+    }
+    if press_and_show(rig, &rig.element.clone())?.is_none() {
+        attempt_fail!("no overlay (second press)");
+    }
+    let Some(labels) = rig.labels.next(Duration::from_secs(1)) else {
+        attempt_fail!("no labels line (second press)");
+    };
+    let Some(label) = label_for(&labels, old) else {
+        attempt_fail!("second press wasn't served from the cache (no label at the old place)");
+    };
+    input::type_text(&label)?;
+    // Not acted on: fresh labels instead, the mover at its new place.
+    let Some(fresh) = rig.labels.next(SHOW_TIMEOUT) else {
+        let s = page_state(rig.target.hwnd);
+        attempt_fail!(
+            "no fresh labels after the stale label (last={:?})",
+            s.get("last")
+        );
+    };
+    if num(&page_state(rig.target.hwnd), "n") != num(&s0, "n") {
+        attempt_fail!("the stale label acted");
+    }
+    let Some(label) = label_for(&fresh, new) else {
+        attempt_fail!("fresh labels have no label at the mover's new place");
+    };
+    input::type_text(&label)?;
+    let Some(s1) = wait_action(rig.target.hwnd, num(&s0, "n"), HIDE_TIMEOUT) else {
+        attempt_fail!("no action after the fresh label");
+    };
+    if s1.get("last").map(String::as_str) != Some("click:mover") {
+        attempt_fail!("wrong action: {:?}", s1.get("last"));
+    }
+    if num(&s1, "keys") != num(&s0, "keys") {
+        attempt_fail!("key(s) leaked into the page");
+    }
+    Ok(Some(Ok(String::new())))
+}
+
+/// Labels from a fresh search over an element that moves while they
+/// show: it is still the element picked, so it is acted on at once,
+/// with no second search.
+fn precheck_fresh_moved(rig: &mut Rig) -> CaseResult {
+    let s0 = ready_page(rig)?;
+    let (pos0, old) = mover(rig, &s0)?;
+    // The page moves the mover 400 ms from now, while the labels show.
+    tap_char('n')?;
+    if press_and_show(rig, &rig.element.clone())?.is_none() {
+        fail!("no overlay");
+    }
+    let Some(labels) = rig.labels.next(Duration::from_secs(1)) else {
+        fail!("no labels line");
+    };
+    let Some(label) = label_for(&labels, old) else {
+        fail!("no label at the mover's place (it moved before the labels showed?)");
+    };
+    if wait_moved(rig, &pos0, Duration::from_secs(1)).is_none() {
+        fail!("the mover didn't move while the labels showed");
+    }
+    input::type_text(&label)?;
+    let Some(s1) = wait_action(rig.target.hwnd, num(&s0, "n"), HIDE_TIMEOUT) else {
+        fail!("no action (searched again instead?)");
+    };
+    if s1.get("last").map(String::as_str) != Some("click:mover") {
+        fail!("wrong action: {:?}", s1.get("last"));
+    }
+    if rig.labels.next(Duration::from_millis(300)).is_some() {
+        fail!("searched again for a moved element with fresh labels");
+    }
+    Ok(Ok(String::new()))
+}
+
 struct LabelsFile {
     path: PathBuf,
     /// Lines consumed so far.

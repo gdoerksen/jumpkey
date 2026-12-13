@@ -126,8 +126,11 @@ After launching, `jumpkey` registers its global hotkeys and a tray icon. The def
 | Right-click     | `Shift` + hint letter   | Hold Shift while typing the last letter to open the element's context menu.        |
 | Backspace       | `Backspace`             | Drops the last typed character (inside an overlay).                                |
 | Cancel          | `Esc`                   | Dismisses the current overlay without doing anything.                              |
+| Close           | the same hotkey again   | Closes the overlay (pressing it twice never opens it twice).                       |
 | Settings        | Tray menu → Settings... | Open the visual configuration dialog.                                              |
 | Quit            | Tray menu → Quit        | Cleanly exits `jumpkey`.                                                            |
+
+The app you're using keeps keyboard focus while the hints show, so its open menus and dropdowns stay open; jumpkey reads what you type through a keyboard hook until the hints close. Clicking, turning the mouse wheel or switching windows closes the hints (the click still reaches the app). Windows running as administrator are the exception: jumpkey can't read keys sent to them, so there the overlay takes focus. Windows also doesn't let jumpkey read inside an admin window, so the element picker finds nothing there (with the default active-window scope it shows a message saying so); the window picker works. Running jumpkey as administrator lifts both limits. If the element you picked has disappeared by the time jumpkey acts, or has moved since a cached search drew its label, nothing is clicked and fresh hints appear.
 
 The modifier only needs to be held on the **last** (completing) keystroke — you don't have to hold it while typing a multi-letter label. For example, to double-click an element with the label `df`, type `d` normally, then hold `Ctrl` and press `f`. If both `Ctrl` and `Shift` are held, `Ctrl` (double-click) takes precedence.
 
@@ -256,6 +259,8 @@ Missing keys, missing sections, and an entirely missing file all fall back to th
 - [x] Hint overlay (transparent layered window) with collision resolution
 - [x] Invoke action dispatch
 - [x] Window picker mode (Alt-Tab with hints, all monitors)
+- [x] The overlay never takes focus and lets clicks through, so open menus stay open (reads keys through a keyboard hook)
+- [x] Checks the picked element is still there before acting, and shows fresh hints if not
 - [x] Multi-monitor coordinate handling
 - [x] System tray icon + context menu
 - [x] CLI flags (`--version`, `--help`, `--no-tray`)
@@ -321,7 +326,6 @@ Missing keys, missing sections, and an entirely missing file all fall back to th
 - [ ] Polished tray icon (multi-resolution `.ico` instead of the procedural badge)
 - [ ] Hot-reload config without restarting (re-register hotkeys at runtime)
 - [ ] Per-color overrides exposed in the Settings dialog (today only badge backgrounds are editable)
-- [ ] Click-through overlay so non-target apps still see the mouse
 - [ ] Winget manifest (Windows)
 
 ### Under consideration — Linux backend

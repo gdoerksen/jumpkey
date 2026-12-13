@@ -14,6 +14,74 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-13: admin-window hand test (roadmap step 6, PR 4b and 5)
+
+By hand, by the owner, on the PR5 build with the review fixes
+(`1f2ec72`, before the rebase), jumpkey not elevated. Targets: Task
+Manager and an admin terminal. Telemetry confirmed each pick's path.
+
+- **Element picker: nothing to pick.** Every press on an admin window
+  ended `outcome = empty` (`overlay_activated = true`): Windows blocks
+  UI Automation from a non-elevated process into an elevated one, so
+  the search finds no elements. Not a regression: the PR4a build
+  (`1a4668f`) behaves the same, and so does clicking admin UI. The
+  activated overlay only matters for the window picker (EnumWindows
+  sees admin windows) and for a target jumpkey can't query.
+- **Window picker with an admin window in front: all 6 steps pass.**
+  4 picks (the chosen window came to the front); cancels by Esc, by a
+  click inside the admin window and by Alt+Tab (`focus_lost`, the
+  review's stuck-labels fix), and by the same hotkey; a menu in a
+  normal window stayed open with the element hotkey (no-activate path
+  unchanged).
+- Esc during the search, before labels show, still isn't seen for an
+  admin window (documented gap).
+
+## 2026-12-12: check before acting (roadmap step 6, PR 5)
+
+**Verdict: no cost on the way to the labels.** The check runs after
+the label is typed (one bounds read on the worker, ~1 ms), so
+hotkey → visible shouldn't move, and doesn't beyond noise.
+
+- **Builds:** A = PR 4b (`feat/step6-no-activate`, 61f7bb4 tree),
+  B = PR 5 (`feat/step6-precheck`, uncommitted build). Release with
+  `telemetry`.
+- **Command:** `pick-bench --preset baseline --exe-a … --exe-b …`
+  (`20261212-221229-ab-step6-pr5`, every scenario, 30 presses per
+  build per pattern).
+
+| Scenario | repeat-press:300 A / B | switch-then-press:300 A / B | switch-then-press:2000 A / B |
+|---|---|---|---|
+| dense-list | 25.4 / 26.0 | 162.0 / 161.2 | 161.6 / 161.0 |
+| edge-cases | 22.0 / 22.4 | 128.1 / 128.6 | 126.4 / 129.0 |
+| edge-dense-list | 19.4 / 22.8 | 161.7 / 161.4 | 166.4 / 167.4 |
+| explorer-folder | 21.5 / 24.6 | 152.5 / 152.7 | 151.7 / 151.0 |
+| form | 23.2 / 22.9 | 37.1 / 36.9 | 39.7 / 40.1 |
+| long-feed | 24.4 / 22.9 | 240.5 / 239.6 | 235.2 / 237.2 |
+| nested-menu | 23.8 / 24.1 | 35.4 / 35.8 | 38.9 / 38.8 |
+| tabs | 22.7 / 24.3 | 35.2 / 35.0 | 36.5 / 38.9 |
+| terminal-split | 21.3 / 22.1 | 29.2 / 29.3 | 31.2 / 34.1 |
+| vscode-repo | 21.6 / 24.8 | 71.5 / 69.6 | 64.7 / 63.9 |
+
+- All rows within ±3.4 ms; 12 of 30 faster. The +3 ms `repeat-press`
+  rows are the cache-TTL edge again: both builds hit the cache on the
+  same presses (18/30 on the browser lists, 30/30 on small pages), and
+  the cache-hit medians differ by at most 1.5 ms either way.
+- No timeouts. jumpkey CPU per press 33.0 → 33.1 ms. Esc → hidden p50
+  1.12 vs 1.14 ms. `foreground_kept` 900/900. Idle 0.023 % vs 0.022 %
+  of one core.
+- Not measured: label → action time (the check adds one cross-process
+  bounds read before acting; right-click and double-click reuse it).
+
+**Live checks** (`step6-pr5-1`, 21 cases × 10): every case 10/10,
+including the new `precheck-moved` (cached labels, mover moved: no
+click, fresh labels, the new label clicks it) and
+`precheck-fresh-moved` (fresh labels, mover moves while they show:
+clicked at once, no second search). An earlier run of only the new
+cases had one `precheck-moved` miss on the run's very first press (no
+overlay within 5 s, before any re-search); it didn't recur.
+
+---
+
 ## 2026-12-12: no-activate pick overlay (roadmap step 6, PR 4b)
 
 **Verdict: faster everywhere, and the re-search after every pick (#48)

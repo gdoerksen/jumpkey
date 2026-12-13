@@ -275,11 +275,17 @@ pub struct Shell {
     input: InputThread,
     /// The live pick's input, from its search until its labels close.
     pick_input: Option<PickHook>,
+    /// The pick `pick_input` belongs to. An older pick ending (its
+    /// action replied after a new pick started) must not drop it.
+    pick_input_req: Option<ReqId>,
     /// The live pick's target is elevated (the hooks can't see its
     /// keys), so its overlay takes focus. Set when its search starts.
     activate_overlay: bool,
     /// The window the last pick was for (see `begin_search`).
     pick_target: HWND,
+    /// The last pick searched only an elevated window (scope: active
+    /// window), so an empty result means jumpkey couldn't see inside it.
+    searched_only_elevated: bool,
     /// When the hook saw the pick input being handled (QPC), so
     /// `key_complete` is the key's time, not when the main loop got it.
     input_qpc: Option<i64>,
@@ -314,8 +320,10 @@ impl Shell {
             uia,
             input,
             pick_input: None,
+            pick_input_req: None,
             activate_overlay: false,
             pick_target: HWND::default(),
+            searched_only_elevated: false,
             input_qpc: None,
             overlay: PickOverlay::new(),
             traces: HashMap::new(),
@@ -450,6 +458,7 @@ impl Shell {
         let mut search = SearchRequest {
             scope: self.runtime.scope_mode,
             ctx: PickContext::default(),
+            fresh: false,
         };
         if driver.machine().live_kind() == Some(kind) {
             // Closes the pick that's showing: no trace, no context.
@@ -526,15 +535,26 @@ impl Shell {
         }
     }
 
+    /// End `req`'s pick input, if the current one is its.
+    fn drop_pick_input(&mut self, req: ReqId) {
+        if self.pick_input_req == Some(req) {
+            self.pick_input = None;
+            self.pick_input_req = None;
+        }
+    }
+
     fn begin_search(&mut self, req: Request) -> Option<Event<Handles>> {
-        let trace = self.pending_trace.take().unwrap_or_else(|| {
-            let name = match req.kind {
-                PickKind::Element => "element",
-                PickKind::Window => "window",
-            };
-            PickTrace::begin(name, &req.search.scope)
+        // A re-search (the picked element was stale) continues its
+        // pick's trace; a new pick takes the one `command_for` began.
+        let trace = self.traces.entry(req.id).or_insert_with(|| {
+            self.pending_trace.take().unwrap_or_else(|| {
+                let name = match req.kind {
+                    PickKind::Element => "element",
+                    PickKind::Window => "window",
+                };
+                PickTrace::begin(name, &req.search.scope)
+            })
         });
-        let trace = self.traces.entry(req.id).or_insert(trace);
         let _e = trace.enter();
         // An element search starts first, so the worker walks while the
         // hooks go in; labels can't show before the hook does, since the
@@ -551,8 +571,10 @@ impl Shell {
         // Keys come from the hook from now on (Esc and the hotkeys while
         // searching; every key once labels show).
         self.pick_input = None;
+        self.pick_input_req = None;
         // The window the pick is for: the one captured in the context
-        // (element picks, and a window pick replacing a pick on an
+        // (element picks, so a re-search watches the same window as the
+        // first search; and a window pick replacing a pick on an
         // activated overlay); else the foreground window now.
         let target = match req.search.ctx.target {
             Some(w) => crate::windows::hwnd_of(w),
@@ -568,6 +590,8 @@ impl Shell {
         // picks.
         self.activate_overlay = crate::windows::elevation::target_is_elevated(target);
         trace.overlay_activated(self.activate_overlay);
+        self.searched_only_elevated =
+            self.activate_overlay && req.search.scope == ScopeMode::ActiveWindow;
         if self.activate_overlay {
             tracing::info!("elevated target: the overlay takes focus for this pick");
         }
@@ -581,6 +605,7 @@ impl Shell {
             Ok(hook) => {
                 trace.hook_installed(hook.install_us());
                 self.pick_input = Some(hook);
+                self.pick_input_req = Some(req.id);
             }
             Err(e) => {
                 // An element search's reply then finds no live request
@@ -613,11 +638,18 @@ impl Shell {
         req: ReqId,
         chosen: crate::app::Chosen<Handles>,
         action: crate::action::Action,
+        check: PreCheck,
     ) -> Option<Event<Handles>> {
         let trace = self.traces.get(&req);
         let _e = trace.map(PickTrace::enter);
         if let Handles::Windows(list) = chosen.handle() {
             let outcome = match list.get(chosen.slot()) {
+                // The window closed while its label showed. (A window
+                // that moved is still the one picked.)
+                Some(w) if check != PreCheck::Skip && !window_picker::exists(w.hwnd) => {
+                    tracing::info!("picked window is gone; not focusing");
+                    Outcome::Stale(crate::app::StaleReason::Gone)
+                }
                 Some(w) => {
                     tracing::info!("window selected — focusing");
                     match window_picker::focus(w.hwnd) {
@@ -646,7 +678,7 @@ impl Shell {
             .unwrap_or_else(tracing::Span::none);
         if self
             .uia
-            .send(Job::perform(req, chosen, action, PreCheck::Skip, span))
+            .send(Job::perform(req, chosen, action, check, span))
         {
             None
         } else {
@@ -659,20 +691,57 @@ impl Shell {
 
     fn end_pick(&mut self, summary: PickSummary) {
         // Before any notification (a modal box): the hook stays only
-        // until the keys the pick took are released.
-        self.pick_input = None;
+        // until the keys the pick took are released. Only this pick's
+        // own: another may have started while its action ran.
+        self.drop_pick_input(summary.req);
         let trace = self.traces.remove(&summary.req);
         {
             let _e = trace.as_ref().map(PickTrace::enter);
             match &summary.end {
                 PickEnd::Done(Outcome::Done(path)) => tracing::info!(?path, "pick done"),
+                PickEnd::Done(Outcome::Stale(reason)) if summary.gave_up => {
+                    tracing::warn!(
+                        ?reason,
+                        researches = summary.researches,
+                        "picked element kept changing; gave up"
+                    );
+                    let what = match summary.kind {
+                        PickKind::Element => "The element",
+                        PickKind::Window => "The window",
+                    };
+                    notification::info(
+                        "jumpkey",
+                        &format!(
+                            "{what} you picked kept moving or disappearing, so nothing was \
+                             done. Try again once the page has settled."
+                        ),
+                    );
+                }
                 PickEnd::Done(Outcome::Stale(reason)) => {
-                    tracing::warn!(?reason, "picked element was gone")
+                    tracing::info!(
+                        ?reason,
+                        "picked element was stale; not searching again, something else started"
+                    )
                 }
                 PickEnd::Done(Outcome::Failed(error)) => tracing::warn!(%error, "perform failed"),
                 PickEnd::Cancelled(by) => tracing::info!(by = by.as_str(), "pick cancelled"),
                 PickEnd::Interrupted => tracing::info!("pick interrupted by exit"),
                 PickEnd::Empty => match summary.kind {
+                    // Only an admin (elevated) window was searched: Windows
+                    // doesn't let a non-elevated process read its UI, so
+                    // the search always comes back empty. Say why instead
+                    // of nothing. Not for the wider scopes, where an admin
+                    // window in front (full screen, say) would show this on
+                    // every press.
+                    PickKind::Element if self.searched_only_elevated => {
+                        tracing::info!("no elements: the target window is elevated");
+                        notification::info(
+                            "jumpkey",
+                            "This window is running as administrator, so jumpkey can't \
+                             see inside it.\n\nThe window picker still works here. To \
+                             pick elements in admin windows, run jumpkey as administrator.",
+                        );
+                    }
                     PickKind::Element => {
                         tracing::info!("no interactable elements in foreground window")
                     }
@@ -933,16 +1002,21 @@ impl Ports<Handles> for Shell {
                     tel_event!("key_complete");
                 }
                 self.overlay.hide();
-                // The pick's keys are done (acting, or over).
-                self.pick_input = None;
+                // The pick's keys are done (acting, or over). Inline, not
+                // `drop_pick_input`: the trace above borrows `self.traces`.
+                if self.pick_input_req == Some(req) {
+                    self.pick_input = None;
+                    self.pick_input_req = None;
+                }
                 None
             }
             Effect::Perform {
                 req,
                 chosen,
                 action,
+                check,
                 ..
-            } => self.perform(req, chosen, action),
+            } => self.perform(req, chosen, action, check),
             Effect::StartScroll => self.start_scroll(),
             Effect::StopScroll(reason) => {
                 self.stop_scroll(reason);

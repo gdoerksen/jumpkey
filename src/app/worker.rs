@@ -194,6 +194,7 @@ pub fn serve<S: ElementSource>(
                     action = ?action,
                     queue_us = micros(started.saturating_duration_since(queued_at)),
                     invoke_path = tracing::field::Empty,
+                    precheck = tracing::field::Empty,
                     ok = tracing::field::Empty
                 )
                 .entered();
@@ -287,7 +288,9 @@ mod tests {
             search: SearchRequest {
                 scope,
                 ctx: PickContext::default(),
+                fresh: false,
             },
+            researches: 0,
         }
     }
 

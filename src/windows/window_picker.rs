@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE,
-    SW_RESTORE, WS_EX_TOOLWINDOW,
+    IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow, GA_ROOTOWNER,
+    GWL_EXSTYLE, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
 use crate::windows::overlay::Hint;
@@ -275,6 +275,14 @@ pub fn window_hints<'a>(
             extra: Some(w.title.clone()),
         })
         .collect()
+}
+
+/// Whether `hwnd` still names a window (the pre-action check for
+/// window picks: a window that closed while its label showed). A
+/// minimized window still counts; focusing restores it.
+pub fn exists(hwnd: HWND) -> bool {
+    // SAFETY: IsWindow accepts any value.
+    unsafe { IsWindow(hwnd).as_bool() }
 }
 
 /// Bring the given window to the foreground, restoring it first if it was
