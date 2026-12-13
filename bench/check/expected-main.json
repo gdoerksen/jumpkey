@@ -13,7 +13,7 @@
   "window-pick": "pass",
   "switch-picker": "pass",
   "lone-alt": "pass",
-  "menu-win32": "fail",
+  "menu-win32": "pass",
   "scroll-basic": "pass",
   "scroll-to-pick": "pass"
 }

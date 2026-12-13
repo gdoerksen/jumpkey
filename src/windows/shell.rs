@@ -27,6 +27,8 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_USER};
 
+use crate::app::keys::{Hotkey, Phase};
+use crate::app::Input;
 use crate::app::{
     element_hints, hint_anchor, id_for_slot, serve, slot_of, ActionPath, Command, Driver, Effect,
     Event, Hint, Job, Labeler, Outcome, PickContext, PickEnd, PickSummary, Ports, PreCheck, Reply,
@@ -37,8 +39,9 @@ use crate::model::{Element, Role};
 use crate::scroll::{Chords, ExitReason, PickKind};
 use crate::telemetry::PickTrace;
 use crate::windows::hotkey::{HotkeyAction, HotkeyConflict, Hotkeys};
+use crate::windows::input::pick::{PickConfig, PickEvent, PickHook};
 use crate::windows::input::InputThread;
-use crate::windows::overlay::{self, HintStyle, PickOverlay};
+use crate::windows::overlay::{HintStyle, PickOverlay};
 use crate::windows::scroll::indicator::Indicator;
 use crate::windows::scroll::session::{FollowUp, ScrollSession, StartError};
 use crate::windows::tray::{Tray, TrayCommand};
@@ -48,9 +51,13 @@ use crate::{tel_event, tel_record, tel_span};
 use crate::{HintEngine, HintOrder};
 
 /// Thread message from the UI Automation worker: a reply is queued.
-/// (`WM_USER + 1` is the config reload, `+ 2` scroll mode, `+ 3` is
-/// kept for the input thread of PR 3.)
+/// (`WM_USER + 1` is the config reload, `+ 2` scroll mode, `+ 3` a
+/// pick's input.)
 pub const WM_USER_UIA: u32 = WM_USER + 4;
+
+/// Thread message from the input thread: a pick's keys, hotkeys or
+/// cancels are queued ([`PickHook::drain`]).
+pub const WM_USER_INPUT: u32 = WM_USER + 3;
 
 /// Thread message from scroll mode (on the input thread) and its
 /// discovery worker:
@@ -263,8 +270,11 @@ pub struct Shell {
     tray: Option<Tray>,
     cache: SharedCache,
     uia: UiaWorker,
-    /// Keyboard and mouse hooks, installed per mode (scroll mode).
+    /// Keyboard and mouse hooks, installed per mode (scroll mode, a
+    /// pick).
     input: InputThread,
+    /// The live pick's input, from its search until its labels close.
+    pick_input: Option<PickHook>,
     overlay: PickOverlay,
     /// Trace of each pick from its hotkey to its end.
     traces: HashMap<ReqId, PickTrace>,
@@ -295,6 +305,7 @@ impl Shell {
             cache,
             uia,
             input,
+            pick_input: None,
             overlay: PickOverlay::new(),
             traces: HashMap::new(),
             pending_trace: None,
@@ -311,10 +322,35 @@ impl Shell {
     pub fn pump(&mut self, driver: &mut Driver<Handles>) -> Vec<TrayCommand> {
         let mut for_main = Vec::new();
         loop {
-            let mut events: Vec<Event<Handles>> = overlay::take_input()
-                .into_iter()
-                .map(Event::Input)
-                .collect();
+            let mut events: Vec<Event<Handles>> = Vec::new();
+            let picked = self
+                .pick_input
+                .as_ref()
+                .map(PickHook::drain)
+                .unwrap_or_default();
+            for e in picked {
+                match e {
+                    PickEvent::Key { key, modifier } => {
+                        events.push(Event::Input(Input::Key { key, modifier }))
+                    }
+                    PickEvent::Cancel(by) => events.push(Event::Input(Input::Cancel(by))),
+                    PickEvent::Hotkey(h) => {
+                        // A hotkey the hook took (RegisterHotKey never saw
+                        // it): what came before it first, as for hotkeys.
+                        for e in events.drain(..) {
+                            driver.handle(e, self);
+                        }
+                        let action = match h {
+                            Hotkey::PickElement => HotkeyAction::PickElement,
+                            Hotkey::PickWindow => HotkeyAction::PickWindow,
+                            Hotkey::Scroll => HotkeyAction::ScrollMode,
+                            Hotkey::Settings => HotkeyAction::OpenSettings,
+                        };
+                        let cmd = self.command_for(action, driver);
+                        driver.handle(Event::Command(cmd), self);
+                    }
+                }
+            }
             while let Some(reply) = self.uia.try_recv() {
                 self.note_reply(&reply);
                 events.push(reply_event(reply));
@@ -476,18 +512,46 @@ impl Shell {
         });
         let trace = self.traces.entry(req.id).or_insert(trace);
         let _e = trace.enter();
-        match req.kind {
-            PickKind::Element => {
-                tel_event!("enum_start");
-                if self.uia.send(Job::search(&req, trace.span())) {
-                    None
-                } else {
-                    Some(Event::SearchDone {
-                        req: req.id,
-                        result: Err("the UI Automation worker has stopped".into()),
-                    })
-                }
+        // An element search starts first, so the worker walks while the
+        // hooks go in; labels can't show before the hook does, since the
+        // reply is handled on this thread after this returns.
+        if req.kind == PickKind::Element {
+            tel_event!("enum_start");
+            if !self.uia.send(Job::search(&req, trace.span())) {
+                return Some(Event::SearchDone {
+                    req: req.id,
+                    result: Err("the UI Automation worker has stopped".into()),
+                });
             }
+        }
+        // Keys come from the hook from now on (Esc and the hotkeys while
+        // searching; every key once labels show).
+        self.pick_input = None;
+        // SAFETY: no preconditions.
+        let target = unsafe { ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        match self.input.enter_pick(PickConfig {
+            chords: chords_of(&self.config),
+            // SAFETY: no preconditions.
+            main_thread_id: unsafe { GetCurrentThreadId() },
+            wake_message: WM_USER_INPUT,
+            foreground: target,
+        }) {
+            Ok(hook) => {
+                trace.hook_installed(hook.install_us());
+                self.pick_input = Some(hook);
+            }
+            Err(e) => {
+                // An element search's reply then finds no live request
+                // and is dropped.
+                tracing::error!(error = ?e, "pick input unavailable");
+                return Some(Event::SearchDone {
+                    req: req.id,
+                    result: Err(format!("keyboard hook: {e:#}")),
+                });
+            }
+        }
+        match req.kind {
+            PickKind::Element => None,
             PickKind::Window => {
                 let result = {
                     let _s = tel_span!("enum_windows").entered();
@@ -552,6 +616,9 @@ impl Shell {
     }
 
     fn end_pick(&mut self, summary: PickSummary) {
+        // Before any notification (a modal box): the hook stays only
+        // until the keys the pick took are released.
+        self.pick_input = None;
         let trace = self.traces.remove(&summary.req);
         {
             let _e = trace.as_ref().map(PickTrace::enter);
@@ -596,14 +663,7 @@ impl Shell {
                 Err(e) => tracing::warn!(error = ?e, "scroll indicator unavailable"),
             }
         }
-        let hk = &self.config.hotkeys;
-        let chord = |s: &str| crate::windows::hotkey::chord_from_str(s).ok();
-        let chords = Chords {
-            scroll: chord(&hk.scroll_mode),
-            pick_element: chord(&hk.pick_element),
-            pick_window: chord(&hk.pick_window),
-            open_settings: chord(&hk.open_settings),
-        };
+        let chords = chords_of(&self.config);
         // SAFETY: no preconditions.
         let main_thread = unsafe { GetCurrentThreadId() };
         match ScrollSession::start(
@@ -803,6 +863,11 @@ impl Ports<Handles> for Shell {
                     PickKind::Window => self.runtime.window_style,
                 };
                 let _e = self.traces.get(&req).map(PickTrace::enter);
+                // Before the labels appear, so no key typed once they
+                // show reaches the app.
+                if let Some(p) = &self.pick_input {
+                    p.set_phase(Phase::Picking);
+                }
                 match self.overlay.show(hints, style) {
                     Ok(()) => None,
                     Err(e) => Some(Event::LabelsFailed {
@@ -819,6 +884,8 @@ impl Ports<Handles> for Shell {
                 let _e = self.traces.get(&req).map(PickTrace::enter);
                 tel_event!("key_complete");
                 self.overlay.hide();
+                // The pick's keys are done (acting, or over).
+                self.pick_input = None;
                 None
             }
             Effect::Perform {
@@ -841,6 +908,18 @@ impl Ports<Handles> for Shell {
                 None
             }
         }
+    }
+}
+
+/// jumpkey's hotkeys as the hooks match them.
+fn chords_of(config: &Config) -> Chords {
+    let hk = &config.hotkeys;
+    let chord = |s: &str| crate::windows::hotkey::chord_from_str(s).ok();
+    Chords {
+        scroll: chord(&hk.scroll_mode),
+        pick_element: chord(&hk.pick_element),
+        pick_window: chord(&hk.pick_window),
+        open_settings: chord(&hk.open_settings),
     }
 }
 

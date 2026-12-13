@@ -121,6 +121,8 @@ mod off {
         /// The search's queue and reply waits.
         #[inline(always)]
         pub fn search_timing(&self, _queue_us: u64, _reply_us: u64) {}
+        /// No-op without the `telemetry` feature.
+        pub fn hook_installed(&self, _micros: u64) {}
         /// Record how the pick ended.
         #[inline(always)]
         pub fn finish(self, _summary: &PickSummary) {}
@@ -334,6 +336,7 @@ mod schema_tests {
         // SAFETY: no preconditions.
         pick::note_message(WM_HOTKEY, unsafe { GetTickCount() });
         let p = PickTrace::begin(kind, &"ActiveWindow");
+        p.hook_installed(310);
         let element = kind == "element";
         {
             let _e = p.enter();

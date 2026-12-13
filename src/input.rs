@@ -200,6 +200,11 @@ impl KeyTracker {
         self.held.contains(&key)
     }
 
+    /// Keys currently held.
+    pub fn held_keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.held.iter().copied()
+    }
+
     /// Forget everything (call on every mode exit so no key stays stuck).
     pub fn reset(&mut self) {
         self.held.clear();

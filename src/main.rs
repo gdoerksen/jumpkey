@@ -35,7 +35,7 @@ use jumpkey::windows::{
     config_watcher::{self, WM_USER_RELOAD_CONFIG},
     hotkey::Hotkeys,
     ipc, notification,
-    shell::{self, Handles, Runtime, Shell, UiaWorker, WM_USER_SCROLL, WM_USER_UIA},
+    shell::{self, Handles, Runtime, Shell, UiaWorker, WM_USER_INPUT, WM_USER_SCROLL, WM_USER_UIA},
     single_instance::InstanceGuard,
     startup,
     tray::{Tray, TrayCommand},
@@ -403,8 +403,10 @@ fn run_windows(cli: Cli) -> anyhow::Result<()> {
             shell.reload_config();
         } else if msg.hwnd.0.is_null() && msg.message == WM_USER_SCROLL {
             shell.scroll_wake(&mut driver);
-        } else if msg.hwnd.0.is_null() && msg.message == WM_USER_UIA {
-            // A worker reply: `pump` takes it.
+        } else if msg.hwnd.0.is_null()
+            && (msg.message == WM_USER_UIA || msg.message == WM_USER_INPUT)
+        {
+            // A worker reply or a pick's input: `pump` takes it.
         } else {
             unsafe {
                 let _ = TranslateMessage(&msg);

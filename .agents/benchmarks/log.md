@@ -14,6 +14,69 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-12: pick keys from the keyboard hook (roadmap step 6, PR 4a)
+
+**Verdict: within noise; one real cost (+0.7 ms, the hook install)
+removed by overlapping it with the search.** A pick's keys, clicks, the
+wheel and window changes now come from the input thread's hooks; the
+overlay still takes focus (PR 4b removes that).
+
+- **Builds:** A = `2e55831` (main, PR 3), B = PR 4a
+  (`feat/step6-pick-hook`, uncommitted build). Release with `telemetry`.
+- **Command:** `pick-bench --preset baseline --scenario dense-list
+  --scenario vscode-repo --scenario terminal-split --exe-a … --exe-b …`
+  (`175737-ab-step6-pr4a`), 30 presses per build in blocks of 5.
+
+**A/B, hotkey → visible** (B here installs the hooks before starting the
+search; see below for the final order):
+
+| Scenario / pattern | A p50 | B p50 | diff | A p95 | B p95 |
+|---|---|---|---|---|---|
+| dense-list repeat-press:300 | 28.7 | 33.2 | +15.8 % | 171.2 | 168.8 |
+| dense-list switch-then-press:2000 | 170.2 | 169.4 | −0.5 % | 178.3 | 176.4 |
+| dense-list switch-then-press:300 | 171.0 | 169.3 | −1.0 % | 193.8 | 177.1 |
+| terminal-split repeat-press:300 | 17.8 | 25.0 | +40.2 % | 32.8 | 35.5 |
+| terminal-split switch-then-press:2000 | 34.6 | 34.8 | +0.8 % | 43.7 | 39.6 |
+| terminal-split switch-then-press:300 | 28.4 | 28.5 | +0.4 % | 30.0 | 30.5 |
+| vscode-repo repeat-press:300 | 30.9 | 30.3 | −1.8 % | 79.0 | 76.4 |
+| vscode-repo switch-then-press:2000 | 72.5 | 75.0 | +3.5 % | 80.1 | 86.0 |
+| vscode-repo switch-then-press:300 | 75.1 | 74.0 | −1.5 % | 95.6 | 77.9 |
+
+- Median |difference| 1.5 %. No timeouts. Esc → hidden is faster in
+  every row (p50 4.0–9.2 vs 4.4–11.5 ms): Esc no longer waits for the
+  overlay's own message queue.
+- jumpkey CPU per press 36.6 vs 35.5 ms. Idle CPU 0.036 % vs 0.046 % of
+  one core (one 10 s sample each).
+- **The repeat-press rows are not a slowdown.** Each press there is
+  either a cache hit (search ~0.3 ms) or a miss (~16–145 ms): the 500 ms
+  cache TTL counts from the walk's start, and the next press comes about
+  30 + Esc + 10 + 300 ms later, right at the edge. The median moves with
+  the hit/miss mix (terminal-split: 13 hits in B vs 18 in A). Split by
+  mode, hits were +1.1 / +1.7 / −1.2 ms and misses within ±3 ms; a
+  re-run of those rows (`ab-step6-pr4a-repeat`) gave equal hit counts.
+  Telemetry's only significant change was hotkey → enum_start +0.78 ms
+  (the hook install, `hook_install_us` p50 0.4–0.7 ms, p95 ≤ 1.7 ms).
+- **Fix:** the element search now goes to the worker before the hooks
+  are installed (labels still can't show first: the reply is handled on
+  the main thread after that). Re-run (`ab-step6-pr4a-repeat2`):
+  hotkey → enum_start +0.05 / −0.01 ms, hotkey → visible p50 +0.8 /
+  +0.6 ms (dense-list / terminal-split), within the gate.
+- Main-thread stall max on terminal-split repeat presses is +3.5 ms
+  (p50 14.7 vs 11.2 ms), significant but under the 20 ms target; not
+  yet traced (candidates: waiting for the input thread to install and
+  to leave). Re-check in PR 4b, which changes the show path.
+
+**Live checks** (`step6-pr4a-2`, 10 repeats): every case as expected,
+and `menu-win32` now passes 10/10 (Esc reaches jumpkey while a Win32
+popup menu is open); `expected-main.json` updated. `focus-kept` still
+fails, for PR 4b. The first run (`step6-pr4a`) failed `pick-modifiers`
+on every Shift repetition and 1–2 of 10 in six other cases: the hook
+was installed while the hotkey's releases were already in flight, so
+it never saw them. The seeded Shift then hid a real Shift, and the
+seeded hotkey key made the next real press look like a repeat (taken as
+a label key, or by a pick still draining). Before each event the filter
+now drops held keys that `GetAsyncKeyState` says are up.
+
 ## 2026-12-12: shared input thread, scroll mode on it (roadmap step 6, PR 3)
 
 **Verdict: no change to picking or scroll mode; idle cost unchanged.**

@@ -9,18 +9,22 @@
 //!
 //! - **Idle:** nothing is hooked. The thread only keeps a hidden window
 //!   for session-lock notifications.
-//! - **In a mode** ([`InputThread::enter_scroll`]): the hooks plus the
+//! - **In a mode** ([`InputThread::enter_scroll`],
+//!   [`InputThread::enter_pick`]): the hooks plus the
 //!   foreground and desktop-switch WinEvents are installed, and the
 //!   mode's state lives on this thread, so its verdicts never wait for
 //!   the main thread. Entering returns once the hooks are in, so no key
 //!   typed after it returns is missed; leaving (dropping the mode's
-//!   handle) returns once they're out.
+//!   handle) returns once they're out, except that a pick keeps them
+//!   until the keys it took are released (at most [`DRAIN_MS`]), so the
+//!   app never sees a release without its press.
 //!
 //! Each mode gets a number; a command for a mode that has already ended
 //! is ignored. Events carrying [`JUMPKEY_INPUT_TAG`] are jumpkey's own
 //! and are ignored; every other event, injected or not, counts as real
 //! (keys remapped by PowerToys or AutoHotkey arrive injected).
 
+pub mod pick;
 pub mod scroll;
 
 use std::cell::RefCell;
@@ -39,6 +43,11 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     PeekMessageW, PostThreadMessageW, RegisterClassExW, SetWindowsHookExW, TranslateMessage,
@@ -48,13 +57,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_POPUP, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT,
     WTS_SESSION_LOCK,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, KillTimer, SetTimer, GA_ROOT, LLKHF_EXTENDED, WM_TIMER,
+};
 
+use crate::input::Mods;
 use crate::scroll::ExitReason;
 use crate::windows::JUMPKEY_INPUT_TAG;
+use pick::{PickConfig, PickHook, PickState};
 use scroll::{HookConfig, ScrollHook, ScrollState};
 
 /// Thread message to the input thread: a [`Request`] is waiting.
 const WM_INPUT_REQUEST: u32 = WM_APP + 0x51;
+/// Thread message to the input thread from its own hook: an ended pick
+/// has no taken key down any more, so its hooks can go.
+const WM_INPUT_DRAINED: u32 = WM_APP + 0x52;
+
+/// Longest an ended pick keeps its hooks waiting for the keys it took
+/// to be released.
+pub const DRAIN_MS: u32 = 2000;
 
 /// What the main thread asks of the input thread.
 enum Request {
@@ -65,9 +86,17 @@ enum Request {
         setup: scroll::Setup,
         done: Sender<Result<u64>>,
     },
+    /// Install the hooks and start a pick's input. Replies like
+    /// `EnterScroll`.
+    EnterPick {
+        mode: u64,
+        setup: pick::Setup,
+        done: Sender<Result<u64>>,
+    },
     /// A command for scroll mode `mode`.
     Scroll { mode: u64, cmd: scroll::Command },
-    /// End mode `mode` and remove the hooks. Replies once they're out.
+    /// End mode `mode` and remove the hooks (a pick: once its taken keys
+    /// are up). Replies once the mode has ended.
     Leave { mode: u64, done: Sender<()> },
 }
 
@@ -173,6 +202,49 @@ impl InputThread {
     }
 }
 
+impl InputThread {
+    /// Start a pick's input: install the hooks and seed the held keys,
+    /// in the searching phase. Returns once the hooks are in. Only one
+    /// mode runs at a time: drop the previous handle first.
+    pub fn enter_pick(&self, cfg: PickConfig) -> Result<PickHook> {
+        let mode = self.next_mode.fetch_add(1, Ordering::Relaxed);
+        let (tx, events) = mpsc::channel();
+        let phase = Arc::new(AtomicU8::new(0));
+        let posted = Arc::new(AtomicU64::new(0));
+        let taken = Arc::new(AtomicU64::new(0));
+        let setup = pick::Setup {
+            chords: cfg.chords,
+            out: tx,
+            main_tid: cfg.main_thread_id,
+            wake: cfg.wake_message,
+            foreground: cfg.foreground.0 as isize,
+            phase: Arc::clone(&phase),
+            posted: Arc::clone(&posted),
+            taken: Arc::clone(&taken),
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        if !self.link.send(Request::EnterPick {
+            mode,
+            setup,
+            done: done_tx,
+        }) {
+            anyhow::bail!("the input thread isn't running");
+        }
+        let install_us = done_rx
+            .recv()
+            .context("the input thread ended while starting a pick")??;
+        Ok(PickHook {
+            link: self.link.clone(),
+            mode,
+            phase,
+            events,
+            posted,
+            taken,
+            install_us,
+        })
+    }
+}
+
 impl Drop for InputThread {
     fn drop(&mut self) {
         // SAFETY: posting a message with no pointers in it.
@@ -188,12 +260,14 @@ impl Drop for InputThread {
 /// The running mode's state.
 enum Mode {
     Scroll(ScrollState),
+    Pick(PickState),
 }
 
 impl Mode {
     fn on_lock(&mut self) {
         match self {
             Mode::Scroll(s) => s.exit(ExitReason::Lock),
+            Mode::Pick(p) => p.on_lock(),
         }
     }
 }
@@ -212,6 +286,8 @@ thread_local! {
     /// The running mode's hooks (kept apart from [`MODE`] so removing
     /// them never needs the mode borrowed).
     static HOOKS: RefCell<Option<Hooks>> = const { RefCell::new(None) };
+    /// The timer that ends an ended pick's wait for its keys (0 = none).
+    static DRAIN_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Run `f` on the running mode. `None` when idle, or when re-entered
@@ -237,11 +313,28 @@ fn thread_main(requests: Receiver<Request>, ready: Sender<u32>) {
         let _ = ready.send(GetCurrentThreadId());
 
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.hwnd.0.is_null() && msg.message == WM_INPUT_REQUEST {
-                for req in requests.try_iter() {
-                    handle(req);
+            if msg.hwnd.0.is_null() {
+                match msg.message {
+                    WM_INPUT_REQUEST => {
+                        for req in requests.try_iter() {
+                            handle(req);
+                        }
+                        continue;
+                    }
+                    // An ended pick's keys are all up, or it waited long
+                    // enough.
+                    WM_INPUT_DRAINED => {
+                        if with_mode(|m| matches!(m, Mode::Pick(p) if p.drained())) == Some(true) {
+                            leave_mode();
+                        }
+                        continue;
+                    }
+                    WM_TIMER if msg.wParam.0 == DRAIN_TIMER.with(|t| t.get()) => {
+                        leave_mode();
+                        continue;
+                    }
+                    _ => {}
                 }
-                continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -258,40 +351,62 @@ fn thread_main(requests: Receiver<Request>, ready: Sender<u32>) {
 fn handle(req: Request) {
     match req {
         Request::EnterScroll { mode, setup, done } => {
-            // One mode at a time: a handle the caller hasn't dropped yet
-            // loses its mode.
-            leave_mode();
-            let t = Instant::now();
-            let r = install_hooks().map(|hooks| {
-                // Hooks are in, nothing pumped yet: seed now (see
-                // `scroll::Setup::into_state`).
-                let state = setup.into_state();
-                MODE.with(|m| *m.borrow_mut() = Some((mode, Mode::Scroll(state))));
-                let win_events = install_win_events();
-                HOOKS.with(|h| {
-                    *h.borrow_mut() = Some(Hooks {
-                        win_events,
-                        ..hooks
-                    })
-                });
-                t.elapsed().as_micros() as u64
-            });
-            let _ = done.send(r);
+            let _ = done.send(enter(mode, || Mode::Scroll(setup.into_state())));
+        }
+        Request::EnterPick { mode, setup, done } => {
+            let _ = done.send(enter(mode, || Mode::Pick(setup.into_state())));
         }
         Request::Scroll { mode, cmd } => {
             if current_mode() == Some(mode) {
-                with_mode(|m| match m {
-                    Mode::Scroll(s) => s.command(cmd),
+                with_mode(|m| {
+                    if let Mode::Scroll(s) = m {
+                        s.command(cmd);
+                    }
                 });
             }
         }
         Request::Leave { mode, done } => {
             if current_mode() == Some(mode) {
-                leave_mode();
+                // A pick waits for the keys it took to come up.
+                let wait = with_mode(|m| match m {
+                    Mode::Pick(p) => !p.end(),
+                    Mode::Scroll(_) => false,
+                })
+                .unwrap_or(false);
+                if wait {
+                    // SAFETY: a thread timer on this thread.
+                    let id = unsafe { SetTimer(HWND::default(), 0, DRAIN_MS, None) };
+                    DRAIN_TIMER.with(|t| t.set(id));
+                } else {
+                    leave_mode();
+                }
             }
             let _ = done.send(());
         }
     }
+}
+
+/// Start mode `mode`: install the hooks, then build its state (which
+/// reads the held keys) before anything is pumped, then the WinEvents.
+/// Returns the time it took (µs).
+fn enter(mode: u64, state: impl FnOnce() -> Mode) -> Result<u64> {
+    // One mode at a time: a handle the caller hasn't dropped yet loses
+    // its mode (and an ended pick stops waiting for its keys).
+    leave_mode();
+    let t = Instant::now();
+    let hooks = install_hooks()?;
+    // Hooks are in, nothing pumped yet: seed now (see
+    // `scroll::Setup::into_state`).
+    let state = state();
+    MODE.with(|m| *m.borrow_mut() = Some((mode, state)));
+    let win_events = install_win_events();
+    HOOKS.with(|h| {
+        *h.borrow_mut() = Some(Hooks {
+            win_events,
+            ..hooks
+        })
+    });
+    Ok(t.elapsed().as_micros() as u64)
 }
 
 /// Install both low-level hooks (WinEvents come after the mode is
@@ -334,6 +449,13 @@ fn install_win_events() -> [HWINEVENTHOOK; 2] {
 /// Remove the running mode's hooks, then drop its state. No-op when
 /// idle.
 fn leave_mode() {
+    let timer = DRAIN_TIMER.with(|t| t.replace(0));
+    if timer != 0 {
+        // SAFETY: a thread timer this thread set.
+        unsafe {
+            let _ = KillTimer(HWND::default(), timer);
+        }
+    }
     if let Some(h) = HOOKS.with(|h| h.borrow_mut().take()) {
         // SAFETY: handles this thread installed and hasn't removed.
         unsafe {
@@ -422,6 +544,7 @@ unsafe extern "system" fn win_event_proc(
         } else if event == EVENT_SYSTEM_FOREGROUND {
             match m {
                 Mode::Scroll(s) => s.on_foreground(hwnd),
+                Mode::Pick(p) => p.on_foreground(hwnd),
             }
         }
     });
@@ -431,10 +554,24 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if info.dwExtraInfo != JUMPKEY_INPUT_TAG {
-            let swallow = with_mode(|m| match m {
-                Mode::Scroll(s) => s.on_key(info),
+            let (swallow, drained) = with_mode(|m| match m {
+                Mode::Scroll(s) => (s.on_key(info), false),
+                Mode::Pick(p) => {
+                    let ended = p.drained();
+                    let swallow = p.on_key(info);
+                    (swallow, !ended && p.drained())
+                }
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
+            if drained {
+                // Not from inside the callback: the loop removes them.
+                let _ = PostThreadMessageW(
+                    GetCurrentThreadId(),
+                    WM_INPUT_DRAINED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
             if swallow {
                 return LRESULT(1);
             }
@@ -450,10 +587,76 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let msg = wparam.0 as u32;
             with_mode(|m| match m {
                 Mode::Scroll(s) => s.on_mouse(msg, info),
+                Mode::Pick(p) => p.on_mouse(msg),
             });
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+/// Modifiers really held right now (`GetAsyncKeyState`), to seed a
+/// mode: the hotkey's own modifiers are usually still down.
+fn held_mods() -> Mods {
+    let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
+    Mods {
+        shift: down(VK_SHIFT),
+        ctrl: down(VK_CONTROL),
+        alt: down(VK_MENU),
+        meta: down(VK_LWIN) || down(VK_RWIN),
+    }
+}
+
+/// True when `hwnd` is `target` or one of its child windows. Chromium
+/// raises `EVENT_SYSTEM_FOREGROUND` for its page child window
+/// (`Chrome_RenderWidgetHostHWND`) when a ScrollPattern jump runs; that
+/// isn't the user switching windows (found in the live test).
+fn same_top_level(hwnd: HWND, target: isize) -> bool {
+    if hwnd.0 as isize == target {
+        return true;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    !root.0.is_null() && root.0 as isize == target
+}
+
+/// An unassigned virtual key, injected between a lone Alt's press and
+/// release so the app sees Alt+key instead of an Alt tap (which would
+/// open its menu bar). AutoHotkey's "menu mask key" uses the same one.
+const VK_MASK: u16 = 0xE8;
+
+/// One tagged keyboard event.
+fn tagged_key(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: JUMPKEY_INPUT_TAG,
+            },
+        },
+    }
+}
+
+/// Replace a lone Alt release with mask-key press + release + the same
+/// Alt release, all tagged and in one batch so their order is fixed. The
+/// app sees Alt+mask (no menu bar); the real release is swallowed by the
+/// caller.
+fn send_masked_alt_release(info: &KBDLLHOOKSTRUCT) {
+    let mut alt_flags = KEYEVENTF_KEYUP;
+    if info.flags.0 & LLKHF_EXTENDED.0 != 0 {
+        alt_flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let inputs = [
+        tagged_key(VK_MASK, 0, KEYBD_EVENT_FLAGS(0)),
+        tagged_key(VK_MASK, 0, KEYEVENTF_KEYUP),
+        tagged_key(info.vkCode as u16, info.scanCode as u16, alt_flags),
+    ];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        tracing::debug!(sent, "masked Alt release partly sent");
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +730,32 @@ mod tests {
         link.scroll(old, scroll::Command::Exit(ExitReason::Esc));
         sync(&t);
         assert!(b.drain().is_empty());
+    }
+
+    #[test]
+    fn a_pick_enters_and_leaves_and_scroll_mode_can_follow() {
+        let t = InputThread::start().expect("input thread");
+        let cfg = PickConfig {
+            chords: cfg().chords,
+            main_thread_id: cfg().main_thread_id,
+            wake_message: cfg().wake_message,
+            foreground: HWND::default(),
+        };
+        let p = match t.enter_pick(cfg) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("skipping: low-level hooks unavailable here ({e:#})");
+                return;
+            }
+        };
+        p.set_phase(crate::app::keys::Phase::Picking);
+        assert!(p.drain().is_empty());
+        let old = p.mode;
+        // Nothing taken is down: the hooks go at once.
+        drop(p);
+        sync(&t);
+        let Some(s) = enter(&t) else { return };
+        assert!(s.mode > old);
     }
 
     #[test]

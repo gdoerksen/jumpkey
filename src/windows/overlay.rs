@@ -32,7 +32,6 @@
 //! first hotkey press and reused for the life of the process —
 //! subsequent picks just re-render and re-show.
 
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
@@ -52,18 +51,13 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, GetClassInfoExW, GetSystemMetrics,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, HHOOK, IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    CreateWindowExW, DefWindowProcW, GetClassInfoExW, GetSystemMetrics, LoadCursorW,
+    RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WH_MOUSE_LL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_XBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use super::label_text::{Coverage, Font, LabelText, Role, TextItem};
@@ -81,17 +75,7 @@ const PILL_GAP: i32 = 4;
 /// titles from making one badge wider than a monitor.
 const MAX_EXTRA_CHARS: usize = 50;
 
-/// Custom message posted by [`scroll_hook_proc`] to dismiss the overlay
-/// when a mouse-wheel scroll is detected. `0x8000` is `WM_APP`, the
-/// start of the private application message range.
-const WM_SCROLL_DISMISS: u32 = 0x8000;
-
-/// `WM_MOUSEHWHEEL` (horizontal mouse wheel). Not always re-exported by
-/// the `windows` crate, so we define it from the SDK value.
-const WM_MOUSEHWHEEL_RAW: u32 = 0x020E;
-
 pub use crate::app::hints::{Hint, PickModifier};
-use crate::app::{CancelBy, Input, PickKey};
 
 /// Outline of a hint badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -579,20 +563,6 @@ fn callout_candidates(
     out
 }
 
-/// A focus loss this soon after a mouse button press counts as a click.
-/// Generous: the app under the pointer activates on button-down, well
-/// within this, while a separate Alt+Tab a second later doesn't count.
-const CLICK_TO_FOCUS_LOSS_MS: u64 = 1000;
-
-/// Classify a focus loss from the time since the last mouse button press
-/// during this pick (`None` = no press).
-fn focus_loss_reason(ms_since_button: Option<u64>) -> CancelBy {
-    match ms_since_button {
-        Some(ms) if ms <= CLICK_TO_FOCUS_LOSS_MS => CancelBy::Click,
-        _ => CancelBy::FocusLost,
-    }
-}
-
 struct OverlayState {
     laid: Vec<LaidHint>,
     style: HintStyle,
@@ -935,45 +905,6 @@ impl OverlayState {
                 fill_triangle_argb(bits, dib_w, dib_h, &head, c);
             }
         }
-    }
-}
-
-/// The pick key a `WM_KEYDOWN` stands for, with the Ctrl/Shift state at
-/// that moment. Modifiers only matter on the key that completes a label,
-/// and this is that key's own event, so reading them now is reading them
-/// "on the completing keystroke".
-fn key_input(vk: u32, scancode: u32) -> Input {
-    let key = if vk == VK_ESCAPE.0 as u32 {
-        PickKey::Esc
-    } else if vk == VK_BACK.0 as u32 {
-        PickKey::Backspace
-    } else {
-        // The characters the key produces on the active layout and on
-        // QWERTY; the matcher decides which one counts.
-        let (os, qwerty) = super::keyboard_layout::key_chars(vk, scancode);
-        PickKey::Char { os, qwerty }
-    };
-    Input::Key {
-        key,
-        modifier: current_modifier(),
-    }
-}
-
-/// Sample the Ctrl/Shift state right now.
-///
-/// `GetAsyncKeyState` returns a `SHORT` whose high-order bit is set
-/// while the key is down; we test against `0x8000` (the cast through
-/// `u16` keeps the bit pattern intact regardless of platform short
-/// signedness). Ctrl takes precedence over Shift when both are held
-/// — a deliberate, documented choice (see [`PickModifier`]) that
-/// avoids needing a four-state enum for what users would mistype
-/// half the time anyway.
-fn current_modifier() -> PickModifier {
-    const PRESSED: u16 = 0x8000;
-    unsafe {
-        let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & PRESSED != 0;
-        let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & PRESSED != 0;
-        PickModifier::from_held(ctrl, shift)
     }
 }
 
@@ -1625,40 +1556,6 @@ fn arrowhead_polygon(start: POINT, end: POINT) -> [POINT; 3] {
     [end, left, right]
 }
 
-/// Low-level mouse hook callback installed for the duration of a pick.
-///
-/// Windows 10+ routes `WM_MOUSEWHEEL` to the window under the cursor
-/// (not the focus window) when "Scroll inactive windows when I hover
-/// over them" is enabled (the default). That means wheel events bypass
-/// the overlay entirely and scroll the page underneath, leaving the
-/// badges at stale positions. This hook intercepts the wheel before
-/// it reaches any window and posts [`WM_SCROLL_DISMISS`] to the
-/// overlay so `wnd_proc` can cancel the pick.
-unsafe extern "system" fn scroll_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let msg = wp.0 as u32;
-        if matches!(
-            msg,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-        ) {
-            // Only noted, never swallowed: the click still reaches the app.
-            LAST_BUTTON_DOWN.with(|c| c.set(Some(std::time::Instant::now())));
-        }
-        if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL_RAW {
-            SCROLL_HOOK_TARGET.with(|cell| {
-                let hwnd = cell.get();
-                if !hwnd.0.is_null() {
-                    // Tagged with this showing's number, so a message
-                    // still queued when the next labels show is ignored.
-                    let shown = SHOWN.with(|s| s.get());
-                    let _ = PostMessageW(hwnd, WM_SCROLL_DISMISS, WPARAM(shown), LPARAM(0));
-                }
-            });
-        }
-    }
-    CallNextHookEx(None, code, wp, lp)
-}
-
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // ULW_ALPHA layered windows don't get WM_PAINT for their content
@@ -1666,45 +1563,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         // UpdateLayeredWindow). Swallow it so DefWindowProcW doesn't try
         // to BeginPaint/EndPaint on the layered surface.
         WM_PAINT => LRESULT(0),
-        WM_KEYDOWN => {
-            push_input(|| key_input(wp.0 as u32, ((lp.0 as u32) >> 16) & 0xFF));
-            LRESULT(0)
-        }
-        WM_KILLFOCUS => {
-            // Focus loss cancels, but only while labels show: hiding the
-            // overlay (which still owns focus) sends WM_KILLFOCUS too.
-            push_input(|| {
-                let since = LAST_BUTTON_DOWN
-                    .with(|c| c.get())
-                    .map(|t| t.elapsed().as_millis() as u64);
-                Input::Cancel(focus_loss_reason(since))
-            });
-            LRESULT(0)
-        }
-        WM_SCROLL_DISMISS => {
-            if wp.0 == SHOWN.with(|s| s.get()) {
-                push_input(|| Input::Cancel(CancelBy::Wheel));
-            }
-            LRESULT(0)
-        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
-}
-
-/// Queue an input for the main loop, if labels show.
-fn push_input(input: impl FnOnce() -> Input) {
-    if LIVE.with(|l| l.get()) {
-        let input = input();
-        INPUT.with(|q| q.borrow_mut().push(input));
-    }
-}
-
-/// Inputs the overlay received since the last call (keys, and the
-/// focus loss, click or wheel that cancel a pick), oldest first. The
-/// main loop calls this after every message it dispatches and hands
-/// them to the pick machine.
-pub fn take_input() -> Vec<Input> {
-    INPUT.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
 unsafe fn ensure_class_registered(hinstance: HINSTANCE) -> Result<()> {
@@ -1741,10 +1601,10 @@ unsafe fn virtual_screen_rect() -> (i32, i32, i32, i32) {
 }
 
 /// One pick's labels on screen, driven by the main loop: [`show`],
-/// [`set_typed`] as the user types, [`hide`]. The overlay takes focus
-/// so the keys reach it (until roadmap step 6 PR 4 reads them from the
-/// hook); its window procedure queues them for [`take_input`] instead
-/// of handling them, so the pick machine decides what they mean.
+/// [`set_typed`] as the user types, [`hide`]. The overlay still takes
+/// focus (until roadmap step 6 PR 4b), but its keys, and the click,
+/// wheel or focus change that cancel a pick, come from the input
+/// thread's keyboard and mouse hooks (`crate::windows::input`).
 ///
 /// The HWND, off-screen DIB and memory DC are created on the first
 /// [`show`] and reused, so only the first pick pays the window
@@ -1757,7 +1617,6 @@ unsafe fn virtual_screen_rect() -> (i32, i32, i32, i32) {
 pub struct PickOverlay {
     surface: Option<PersistentOverlay>,
     state: Option<OverlayState>,
-    mouse_hook: Option<HHOOK>,
 }
 
 impl PickOverlay {
@@ -1794,27 +1653,18 @@ impl PickOverlay {
             }
             // Pixels handed to DWM (UpdateLayeredWindow) but not yet shown.
             crate::tel_event!("first_ulw");
-            // Keys and focus loss count from here on.
-            SHOWN.with(|s| s.set(s.get().wrapping_add(1)));
-            LIVE.with(|l| l.set(true));
-            LAST_BUTTON_DOWN.with(|c| c.set(None));
             {
                 // SW_SHOWNOACTIVATE keeps the focused app visually
                 // unchanged underneath; SetForegroundWindow + SetFocus
-                // route the keys to the overlay.
+                // still activate the overlay (no-activate comes in PR
+                // 4b). The keys reach jumpkey through the hook either
+                // way.
                 let _s = crate::tel_span!("show_focus").entered();
                 let _ = ShowWindow(surface.hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetForegroundWindow(surface.hwnd);
                 let _ = SetFocus(surface.hwnd);
             }
             crate::tel_event!("shown");
-            // Windows 10+'s "scroll inactive windows" sends WM_MOUSEWHEEL
-            // to the window under the cursor, not the focused overlay.
-            // The hook sees the wheel first and posts WM_SCROLL_DISMISS,
-            // so the pick cancels before the labels drift from the
-            // scrolled content.
-            SCROLL_HOOK_TARGET.with(|cell| cell.set(surface.hwnd));
-            self.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(scroll_hook_proc), None, 0).ok();
         }
         Ok(())
     }
@@ -1830,27 +1680,16 @@ impl PickOverlay {
         }
     }
 
-    /// Hide the labels (no-op when hidden). Input the window received
-    /// but nobody took yet is dropped with them.
+    /// Hide the labels (no-op when hidden).
     pub fn hide(&mut self) {
         if self.state.take().is_none() {
             return;
         }
-        // Before anything else, so the WM_KILLFOCUS that hiding a
-        // focused window sends doesn't read as a cancel.
-        LIVE.with(|l| l.set(false));
-        if let Some(hook) = self.mouse_hook.take() {
-            unsafe {
-                let _ = UnhookWindowsHookEx(hook);
-            }
-        }
-        SCROLL_HOOK_TARGET.with(|cell| cell.set(HWND(std::ptr::null_mut())));
         if let Some(surface) = &self.surface {
             unsafe {
                 let _ = ShowWindow(surface.hwnd, SW_HIDE);
             }
         }
-        INPUT.with(|q| q.borrow_mut().clear());
     }
 }
 
@@ -1858,26 +1697,6 @@ impl Drop for PickOverlay {
     fn drop(&mut self) {
         self.hide();
     }
-}
-
-thread_local! {
-    /// Whether labels show, so the window procedure queues input.
-    static LIVE: Cell<bool> = const { Cell::new(false) };
-    /// Number of the current (or last) showing, carried by
-    /// `WM_SCROLL_DISMISS` so a stale one can be told apart.
-    static SHOWN: Cell<usize> = const { Cell::new(0) };
-    /// Input queued by the window procedure for [`take_input`].
-    static INPUT: RefCell<Vec<Input>> = const { RefCell::new(Vec::new()) };
-}
-
-// Overlay HWND exposed to `scroll_hook_proc` so the low-level mouse
-// hook can post `WM_SCROLL_DISMISS` to the right window. Set in
-// `PickOverlay::show`, cleared in `hide`.
-thread_local! {
-    static SCROLL_HOOK_TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    /// Last mouse button press seen by `scroll_hook_proc` while labels
-    /// show, to tell a click-away from other focus losses.
-    static LAST_BUTTON_DOWN: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
 /// Persistent rendering resources for the overlay: the layered HWND
@@ -2579,6 +2398,7 @@ unsafe fn blit_sprite(bits: *mut u8, dib_w: i32, dib_h: i32, sprite: &Sprite, x0
 #[doc(hidden)]
 pub mod bench {
     use super::*;
+    use std::cell::RefCell;
     use windows::Win32::UI::WindowsAndMessaging::{SM_CXSCREEN, SM_CYSCREEN};
 
     /// Make the process per-monitor DPI aware, as the real overlay is.
@@ -3722,28 +3542,5 @@ mod leader_tests {
         let head = arrowhead_polygon(start, end);
         assert_eq!(head[0].x, 30);
         assert_eq!(head[0].y, 40);
-    }
-}
-
-#[cfg(test)]
-mod cancel_reason_tests {
-    use super::*;
-
-    #[test]
-    fn focus_loss_soon_after_a_click_is_a_click() {
-        assert_eq!(focus_loss_reason(Some(0)), CancelBy::Click);
-        assert_eq!(
-            focus_loss_reason(Some(CLICK_TO_FOCUS_LOSS_MS)),
-            CancelBy::Click
-        );
-    }
-
-    #[test]
-    fn focus_loss_without_a_recent_click_is_focus_lost() {
-        assert_eq!(focus_loss_reason(None), CancelBy::FocusLost);
-        assert_eq!(
-            focus_loss_reason(Some(CLICK_TO_FOCUS_LOSS_MS + 1)),
-            CancelBy::FocusLost
-        );
     }
 }
