@@ -671,8 +671,10 @@ impl Shell {
                 // A step through the menus: the user is typing labels,
                 // and a letter that reached the app now would pick one
                 // of its menu items by its accelerator. Swallow keys as
-                // if the labels showed (they are dropped meanwhile).
-                if req.search.menu_wait.is_some() {
+                // if the labels showed (they are dropped meanwhile). Not
+                // while only looking whether a menu opened: then the
+                // pick may be over, and the keys are the app's.
+                if req.search.menu_wait.is_some_and(|w| w.tentative.is_none()) {
                     hook.set_picking(self.activate_overlay);
                 }
                 self.pick_input = Some(hook);

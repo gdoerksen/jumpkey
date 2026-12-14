@@ -95,6 +95,12 @@ pub(super) fn find_open_menu(
                 continue;
             }
         };
+        tracing::debug!(
+            window = w.0,
+            class = %class_name(hwnd_of(w)),
+            items = items.len(),
+            "menu candidate"
+        );
         if !items.is_empty() {
             tracing::debug!(
                 class = %class_name(hwnd_of(w)),
@@ -152,6 +158,7 @@ pub(super) fn find_in_window_menu(
     if window_ref(root) != target {
         return Ok(None);
     }
+    let menu = innermost_menu(automation, menu)?;
     let items = menu_items(
         &menu,
         &menu_item_condition(automation)?,
@@ -509,6 +516,30 @@ fn focused_menu(automation: &UIAutomation) -> Option<(UIElement, HWND)> {
         el = walker.get_parent_build_cache(&el, &req).ok()?;
     }
     None
+}
+
+/// The innermost menu open inside `menu`: VS Code draws a submenu
+/// inside the menu it came from, and the focus can stay on the item
+/// that opened it, so the menu found from the focus can hold an open
+/// submenu, whose items are the ones to label. The last shown `Menu` in
+/// tree order is the innermost; `menu` itself when none is open.
+fn innermost_menu(automation: &UIAutomation, menu: UIElement) -> anyhow::Result<UIElement> {
+    let request = automation.create_cache_request()?;
+    request.add_property(UIProperty::BoundingRectangle)?;
+    let condition = automation.create_property_condition(
+        UIProperty::ControlType,
+        Variant::from(ControlType::Menu as i32),
+        None,
+    )?;
+    let nested = menu.find_all_build_cache(TreeScope::Descendants, &condition, &request)?;
+    Ok(nested
+        .into_iter()
+        .rev()
+        .find(|m| {
+            m.get_cached_bounding_rectangle()
+                .is_ok_and(|r| r.get_width() > 0 && r.get_height() > 0)
+        })
+        .unwrap_or(menu))
 }
 
 fn root_of(h: isize) -> HWND {

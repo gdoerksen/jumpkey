@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
         - Pressing the hotkey while a menu is open can close the menu. Leaving scroll mode doesn't.
 
 - **Labels on open menus.** Pressing the element hotkey with a menu open labels only that menu's items, so you can pick a menu item with the keyboard. It works with classic Windows menus, browser and Electron menus, Windows Terminal and File Explorer menus, and menus drawn inside the app's window like VS Code's. Esc closes the labels and leaves the menu open. This is an experiment: `label_only_menu = false` in a new `[experimental]` section of `config.toml` turns it off.
+    - **Submenus:** picking an item with a submenu opens it and labels it, and picking a menu-bar item (File, Edit, …) labels the menu it opens, so a chain of menus takes one hotkey. Backspace with nothing typed goes back up a menu; on the first menu it closes the menu and labels the app. `auto_reshow = false` in a new `[menus]` section of `config.toml` opens submenus without labelling them.
 
 ### Changed
 

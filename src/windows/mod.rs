@@ -304,6 +304,7 @@ unsafe impl Send for SendWalkRecord {}
 /// [`ElementId`]). Shared by the snapshot, the cache entry it came from
 /// and the element chosen from it, so a cached element always reaches
 /// the control it was found as (issue #22).
+#[derive(Default)]
 pub struct UiaElements(Vec<UIElement>);
 
 // SAFETY: as for `SendWalkRecord`: every thread that touches these
@@ -1691,7 +1692,15 @@ fn click_at(
 fn open_submenu(el: &UIElement) -> Option<ActionPath> {
     use uiautomation::types::ExpandCollapseState;
     let p = el.get_pattern::<UIExpandCollapsePattern>().ok()?;
-    match p.get_state().ok()? {
+    let state = match p.get_state() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!(error = %e, "reading a menu item's submenu state failed");
+            return None;
+        }
+    };
+    tracing::debug!(?state, "menu item submenu state");
+    match state {
         ExpandCollapseState::Collapsed | ExpandCollapseState::PartiallyExpanded => {
             match p.expand() {
                 Ok(()) => Some(ActionPath::Submenu),

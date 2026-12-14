@@ -9,7 +9,7 @@ use crate::action::Action;
 use crate::config::ScopeMode;
 use crate::model::Bounds;
 
-use super::snapshot::{Chosen, Snapshot};
+use super::snapshot::{Chosen, SlotTable, Snapshot};
 
 /// A top-level window, as the platform names it (an `HWND` on Windows).
 /// Opaque to the core: only compared and passed back.
@@ -76,6 +76,12 @@ pub struct MenuWait {
     /// Close the innermost menu first (Backspace with nothing typed):
     /// see [`ElementSource::close_menu_level`].
     pub close_level: bool,
+    /// Set when it isn't known that a menu will open: a menu item
+    /// outside any menu (a menu-bar item) was invoked, and VS Code's
+    /// report no submenu. The search waits a shorter while
+    /// ([`MenuTiming::tentative_cap`](super::menu::MenuTiming)), and if
+    /// no menu opens it finds nothing, so the pick ends as this action.
+    pub tentative: Option<ActionPath>,
 }
 
 /// What [`ElementSource::perform`] checks before acting: that the
@@ -249,7 +255,7 @@ impl Outcome {
 pub trait ElementSource {
     /// The backend's handle table for one snapshot. Sent to whichever
     /// thread performs the action, so it must be `Send`.
-    type Handle: Send + 'static;
+    type Handle: SlotTable + Default + Send + 'static;
 
     /// Search for elements. An empty snapshot is not an error.
     fn search(&mut self, req: &SearchRequest) -> anyhow::Result<Snapshot<Self::Handle>>;

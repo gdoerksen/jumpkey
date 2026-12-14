@@ -39,6 +39,11 @@
 //! The menus spike saw every submenu appear 7–24 ms after it was opened
 //! and never move afterwards, so the first different menu is labelled
 //! at once; after [`MenuTiming::cap`] whatever is open is labelled.
+//!
+//! VS Code's menu-bar items report no submenu, so after a plain pick of
+//! any menu item that wasn't on a menu the search waits too, but only a
+//! short while ([`MenuWait::tentative`]): a menu that opens gets
+//! labels, and if none does the pick is over.
 
 use std::time::{Duration, Instant};
 
@@ -63,6 +68,9 @@ pub struct MenuTiming {
     pub poll: Duration,
     /// The longest a search waits for the next menu (owner: 500 ms).
     pub cap: Duration,
+    /// The longest it waits when no menu may open at all
+    /// ([`MenuWait::tentative`]): the keys typed meanwhile are dropped.
+    pub tentative_cap: Duration,
 }
 
 impl MenuTiming {
@@ -71,6 +79,7 @@ impl MenuTiming {
         retry: MENU_RETRY,
         poll: Duration::from_millis(10),
         cap: Duration::from_millis(500),
+        tentative_cap: Duration::from_millis(250),
     };
 }
 
@@ -97,6 +106,10 @@ pub fn search_for_pick<S: ElementSource>(
     if let Some(wait) = req.menu_wait {
         if let Some(menu) = wait_for_menu(source, &req.ctx, wait, timing) {
             return Ok(menu);
+        }
+        if wait.tentative.is_some() {
+            // Nothing opened: the action was all there was.
+            return Ok(Snapshot::new(Vec::new(), S::Handle::default(), false));
         }
         return source.search(req);
     }
@@ -149,13 +162,18 @@ fn wait_for_menu<S: ElementSource>(
             tracing::warn!(error = %format!("{e:#}"), "closing a menu level failed");
         }
     }
+    let cap = if wait.tentative.is_some() {
+        timing.tentative_cap
+    } else {
+        timing.cap
+    };
     let started = Instant::now();
     let mut polls = 0u64;
     loop {
         polls += 1;
         let menu = any_menu(source, ctx);
         let changed = menu.as_ref().and_then(Snapshot::menu_sig) != wait.from;
-        if changed || started.elapsed() >= timing.cap {
+        if changed || started.elapsed() >= cap {
             crate::tel_record!(span, "polls", polls);
             crate::tel_record!(span, "changed", changed);
             if !changed {
@@ -414,6 +432,7 @@ mod tests {
         retry: Duration::ZERO,
         poll: Duration::ZERO,
         cap: Duration::from_secs(5),
+        tentative_cap: Duration::from_secs(5),
     };
 
     fn names(s: &Snapshot<Names>) -> Vec<&'static str> {
@@ -545,7 +564,11 @@ mod tests {
     fn waiting(from: Option<crate::app::MenuSig>, close_level: bool) -> SearchRequest {
         SearchRequest {
             fresh: true,
-            menu_wait: Some(MenuWait { from, close_level }),
+            menu_wait: Some(MenuWait {
+                from,
+                close_level,
+                tentative: None,
+            }),
             ..req(true)
         }
     }
@@ -628,6 +651,53 @@ mod tests {
         assert_eq!(names(&s), SUB);
         assert_eq!(s.menu(), Some(MenuKind::InWindow));
         assert_eq!((fake.asked_in_window, fake.searched), (2, 0));
+    }
+
+    fn tentative(from: Option<crate::app::MenuSig>) -> SearchRequest {
+        SearchRequest {
+            fresh: true,
+            menu_wait: Some(MenuWait {
+                from,
+                close_level: false,
+                tentative: Some(crate::app::ActionPath::Invoke),
+            }),
+            ..req(true)
+        }
+    }
+
+    #[test]
+    fn a_menu_bar_item_without_a_known_submenu_labels_the_menu_that_opens() {
+        let mut fake = Fake::new(vec![Ok(MenuProbe::None), Ok(menu(PARENT, MenuKind::Popup))]);
+        let s = run(&mut fake, &tentative(None));
+        assert_eq!(names(&s), PARENT);
+        assert_eq!(fake.searched, 0);
+    }
+
+    #[test]
+    fn when_no_menu_opens_a_tentative_wait_finds_nothing() {
+        let mut fake = Fake::new(vec![]);
+        let timing = MenuTiming {
+            tentative_cap: Duration::ZERO,
+            ..TIMING
+        };
+        let s = search_for_pick(&mut fake, &tentative(None), &timing).unwrap();
+        assert!(s.is_empty(), "the action was all there was");
+        assert_eq!(fake.searched, 0, "the app isn't labelled again");
+    }
+
+    #[test]
+    fn a_tentative_wait_is_the_shorter_one() {
+        // With no menu, a tentative wait gives up at its own cap.
+        let mut fake = Fake::new(vec![]);
+        let timing = MenuTiming {
+            cap: Duration::from_secs(60),
+            tentative_cap: Duration::ZERO,
+            ..TIMING
+        };
+        let started = Instant::now();
+        let s = search_for_pick(&mut fake, &tentative(None), &timing).unwrap();
+        assert!(s.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

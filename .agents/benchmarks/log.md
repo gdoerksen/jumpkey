@@ -14,6 +14,25 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-14: through the menus (roadmap step 7b, PR 2)
+
+A: PR 1 (`target/ab/step7b-pr1.exe`). B: `feat/step7b-menu-chain`
+(`target/ab/step7b-pr2.exe`). Release + telemetry, everyday jumpkey
+closed. Run `20261214-093744-step7b-pr2-ab` (`--preset baseline`, blocks
+of 5); check `*-check-step7b-pr2-full` (28 cases × 10, all 10/10).
+
+The new work runs only after a menu item is picked (the submenu state
+read in `perform`, the menu wait), so ordinary picks shouldn't move:
+
+- Mean p50 +0.24 ms; no row over the A/A floor (2.5 % or 4 ms); B faster
+  in 12 of 30 rows. Four rows over max(3 %, 2 ms), up to +3.7 ms
+  (explorer-folder repeat-press, nested-menu ×2, vscode-repo
+  switch-then-press:2000), scattered; terminal-split
+  switch-then-press:2000 is −5.6 ms. No timeouts. jumpkey CPU per press
+  29.2 vs 28.9 ms; Esc → hidden 1.65 vs 1.68 ms.
+- Menu steps (telemetry, check runs): a Win32 submenu is labelled after
+  2 polls, ~35–45 ms of `menu_wait`; Backspace up 1 poll.
+
 ## 2026-12-14: labels on an open menu (roadmap step 7b, PR 1)
 
 A: PR 3 of step 7a (`target/ab/step7a-pr3.exe`, the code on `main`). B:

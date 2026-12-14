@@ -29,6 +29,10 @@ page. The harness reads only that page's title.
 | `menu-labels-win32` | Opens the check window's popup menu (4 items), shows labels and types the label of item `rep % 4` (top to bottom) | Exactly 4 labels, all on the menu, and the menu reports that item chosen (roadmap step 7b) |
 | `menu-in-window` | Opens the page's own menu (`o`: a `role=menu` drawn over the buttons, focus on its first item, as VS Code draws its menus), shows labels and types the label of `#mi-k` | Exactly 4 labels, that item is clicked, no key reaches the page, and the menu closes |
 | `menu-popup-chromium` | Opens Vivaldi's context menu on the page (Shift+F10), shows labels, presses Esc, then Esc again | Every label is on the menu; the first Esc closes the labels and leaves the menu open; the second closes the menu |
+| `menu-chain` | Opens the check window's popup whose third item, More, has a submenu; shows labels, types More's label, then the label of submenu item `rep % 3` | The labels move to the submenu (3, all on it) and the submenu item is chosen (roadmap step 7b, PR 2) |
+| `menu-backspace-up` | As `menu-chain` up to the submenu's labels, then Backspace twice and Esc | The first Backspace closes the submenu and labels the menu (3 labels on it); the second closes the menu and labels the window; nothing is chosen |
+| `menu-bar` | On the check window with no menu open, types the label on the menu bar's Edit, then the label of Edit's item `rep % 2` | Edit's menu opens with its 2 items labelled, and that item is chosen |
+| `menu-chain-chromium` | Opens Vivaldi's context menu on the page, types the label of its last item with a submenu, then Backspace and Esc twice | The submenu (its own window) gets the labels; Backspace closes it and labels the menu again (as many labels as before) |
 | `scroll-basic` | Scroll mode with the pointer over the page's scroll box, one key three times, then Esc. The key cycles through `j`, `k` (defaults) and `u`, `i` (rebound in `check.toml`'s `[scroll.keys]`) | The box scrolled, no key or Esc reached the page, and the indicator closed |
 | `scroll-to-pick` | The element hotkey during scroll mode | Scroll mode ends (the indicator closes) and the element picker labels the page |
 | `precheck-moved` | Fills the cache, moves the page's "mover" button (`m`), presses again within the cache lifetime and types the mover's label at its old place | Nothing is clicked; fresh labels show (a second search, without the cache) and the mover's new label clicks it |
@@ -52,4 +56,6 @@ worse, shows up as `CHANGED`:
   jumpkey even while a Win32 popup menu is open; and for PR 4b, where
   the overlay no longer takes focus, so `focus-kept` passes; and
   2026-12-14 for roadmap step 7b PR 1, which adds the three `menu-…`
-  cases after `menu-win32`). Every case is expected to pass.
+  cases after `menu-win32`, and PR 2, which adds `menu-chain`,
+  `menu-backspace-up`, `menu-bar` and `menu-chain-chromium`). Every
+  case is expected to pass.

@@ -48,6 +48,7 @@
 use std::collections::HashMap;
 
 use crate::action::Action;
+use crate::model::Role;
 use crate::scroll::{ExitReason, PickKind};
 
 use super::hints::{Hint, PickModifier};
@@ -384,6 +385,8 @@ struct Running {
     menu: Option<MenuKind>,
     /// The menu whose labels showed, if they were a menu's.
     menu_sig: Option<MenuSig>,
+    /// A plain pick of a menu item (an element pick with no modifier).
+    menu_item: bool,
     keys: u32,
     backspaces: u32,
     modifier: Option<PickModifier>,
@@ -660,6 +663,12 @@ impl<H> Machine<H> {
             from_cache: p.snapshot.from_cache(),
             menu: p.snapshot.menu(),
             menu_sig: p.snapshot.menu_sig(),
+            menu_item: p.req.kind == PickKind::Element
+                && modifier == Some(PickModifier::None)
+                && p.snapshot
+                    .elements()
+                    .get(index)
+                    .is_some_and(|e| e.role == Role::MenuItem),
             keys: p.keys,
             backspaces: p.backspaces,
             modifier,
@@ -696,6 +705,7 @@ impl<H> Machine<H> {
                 menu_wait: Some(MenuWait {
                     from: Some(from),
                     close_level: true,
+                    tentative: None,
                 }),
                 ..p.req.search
             },
@@ -732,6 +742,21 @@ impl<H> Machine<H> {
                 out.push(Effect::EndPick(base(PickEnd::Failed(error))));
                 return;
             }
+        };
+        let tentative = request.search.menu_wait.and_then(|w| w.tentative);
+        if let (Some(path), true) = (tentative, snapshot.is_empty()) {
+            // A menu item was invoked and no menu opened: the pick was
+            // that action.
+            out.push(Effect::EndPick(base(PickEnd::Done(Outcome::Done(path)))));
+            return;
+        }
+        let request = if tentative.is_some() {
+            Request {
+                submenus: request.submenus + 1,
+                ..request
+            }
+        } else {
+            request
         };
         if snapshot.is_empty() {
             out.push(Effect::EndPick(PickSummary {
@@ -776,23 +801,30 @@ impl<H> Machine<H> {
             return;
         };
         // A submenu opened: go on into it, if the pick follows submenus
-        // and the user hasn't moved on.
+        // and the user hasn't moved on. A menu item invoked outside any
+        // menu (a menu-bar item that doesn't report its menu, as in VS
+        // Code) may have opened one: look, briefly.
         let search = running.req.search;
-        if outcome == Outcome::Done(ActionPath::Submenu)
-            && current
-            && search.menus
-            && search.follow_submenus
-        {
+        let step = match outcome {
+            Outcome::Done(ActionPath::Submenu) => Some(None),
+            Outcome::Done(path) if running.menu_item && running.menu_sig.is_none() => {
+                Some(Some(path))
+            }
+            _ => None,
+        };
+        if let (Some(tentative), true) = (step, current && search.menus && search.follow_submenus) {
             let again = Request {
                 search: SearchRequest {
                     fresh: true,
                     menu_wait: Some(MenuWait {
                         from: running.menu_sig,
                         close_level: false,
+                        tentative,
                     }),
                     ..search
                 },
-                submenus: running.req.submenus + 1,
+                // A tentative step counts once a menu turns up.
+                submenus: running.req.submenus + u32::from(tentative.is_none()),
                 ..running.req
             };
             self.carried = Some((again.id, running.keys, running.backspaces));
@@ -1613,6 +1645,7 @@ pub(crate) mod tests {
             Some(MenuWait {
                 from: sig(&["new", "recent"]),
                 close_level: false,
+                tentative: None,
             }),
             "waits for a menu other than the one labelled"
         );
@@ -1656,10 +1689,105 @@ pub(crate) mod tests {
             r.searched().search.menu_wait,
             Some(MenuWait {
                 from: None,
-                close_level: false
+                close_level: false,
+                tentative: None,
             }),
             "labels that weren't a menu's: wait for any menu"
         );
+    }
+
+    /// A snapshot of menu items (a menu bar), not on a menu.
+    fn menu_bar(names: &[&'static str]) -> Snapshot<Names> {
+        let s = snapshot(names);
+        let elements = s
+            .elements()
+            .iter()
+            .map(|e| Element {
+                role: Role::MenuItem,
+                ..e.clone()
+            })
+            .collect();
+        Snapshot::new(elements, Arc::new(names.to_vec()), false)
+    }
+
+    fn found_bar(r: &mut Rig, req: u64, names: &[&'static str]) -> Vec<String> {
+        r.send(Event::SearchDone {
+            req: ReqId(req),
+            result: Ok(menu_bar(names)),
+        })
+    }
+
+    #[test]
+    fn a_menu_item_outside_a_menu_may_open_one() {
+        // VS Code's menu-bar items don't report their menus: invoked.
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_bar(&mut r, 1, &["file", "edit"]);
+        assert_eq!(r.input(key('a')), ["hide#1", "perform#1 edit Invoke"]);
+        assert_eq!(r.done(1), ["search#1 Element"]);
+        let again = r.searched();
+        assert_eq!(
+            again.search.menu_wait,
+            Some(MenuWait {
+                from: None,
+                close_level: false,
+                tentative: Some(ActionPath::Invoke),
+            })
+        );
+        assert_eq!(again.submenus, 0, "not yet: no menu may open");
+        assert_eq!(found_menu(&mut r, 1, &["copy", "paste"]), ["show#1 a,b"]);
+        r.input(ESC);
+        assert_eq!(r.summary().submenus, 1, "a menu did open");
+    }
+
+    #[test]
+    fn when_no_menu_opens_the_pick_was_the_action() {
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_bar(&mut r, 1, &["file", "edit"]);
+        r.input(key('a'));
+        r.done(1);
+        assert_eq!(
+            r.send(Event::SearchDone {
+                req: ReqId(1),
+                result: Ok(Snapshot::new(Vec::new(), Names::default(), false)),
+            }),
+            ["end#1 picked"]
+        );
+        let s = r.summary();
+        assert_eq!(s.end, PickEnd::Done(Outcome::Done(ActionPath::Invoke)));
+        assert_eq!(s.submenus, 0);
+    }
+
+    #[test]
+    fn only_a_plain_pick_of_a_menu_item_off_a_menu_looks_for_one() {
+        // A modifier: a right-click or double-click, not "open".
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_bar(&mut r, 1, &["file", "edit"]);
+        r.input(key_mod('a', PickModifier::Shift));
+        assert_eq!(r.done(1), ["end#1 picked"]);
+        // Buttons.
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        r.found(1, &["ok", "cancel"]);
+        r.input(key('a'));
+        assert_eq!(r.done(1), ["end#1 picked"]);
+        // A leaf item on a menu: it ran, and the menu closed.
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        r.send(Event::SearchDone {
+            req: ReqId(1),
+            result: Ok(menu_bar(&["cut", "copy"]).in_menu(MenuKind::Popup)),
+        });
+        r.input(key('a'));
+        assert_eq!(r.done(1), ["end#1 picked"]);
+        // Without following submenus.
+        let mut r = Rig::new();
+        r.cmd(menu_pick(false));
+        found_bar(&mut r, 1, &["file", "edit"]);
+        r.input(key('a'));
+        assert_eq!(r.done(1), ["end#1 picked"]);
     }
 
     #[test]
@@ -1674,6 +1802,7 @@ pub(crate) mod tests {
             Some(MenuWait {
                 from: sig(&["a.txt", "b.txt"]),
                 close_level: true,
+                tentative: None,
             })
         );
         assert_eq!(again.menu_backs, 1);
