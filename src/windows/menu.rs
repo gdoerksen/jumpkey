@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::app::menu::{menu_candidates, TopWindow};
+use crate::app::menu::{menu_candidates, FocusRecord, TopWindow};
 use crate::app::{MenuKind, MenuProbe, PickContext, Snapshot, WindowRef};
 use crate::model::{Bounds, Element, ElementId, Role};
 
@@ -131,12 +131,11 @@ pub(super) fn find_in_window_menu(
     let Some(target) = ctx.target else {
         return Ok(None);
     };
-    let target = hwnd_of(target);
     let span = crate::tel_span!("menu_focus", checked_now = false).entered();
     let seq = FOCUS_SEQ.load(Ordering::SeqCst);
-    match FocusWatcher::known() {
+    match focus_record().known(seq) {
         Some(None) => return Ok(None),
-        Some(Some(root)) if root != target.0 as isize => return Ok(None),
+        Some(Some(root)) if root != target => return Ok(None),
         // In a menu of the target: find it.
         Some(Some(_)) => {}
         None => {
@@ -145,12 +144,12 @@ pub(super) fn find_in_window_menu(
     }
     let focused = focused_menu(automation);
     // What this check saw also answers later picks, until the focus
-    // changes (the watcher only checks after a change).
-    record_check(seq, focused.as_ref().map_or(0, |(_, root)| root.0 as isize));
+    // changes (while the watcher runs; see `FocusRecord`).
+    focus_record().record(seq, focused.as_ref().map(|(_, root)| window_ref(*root)));
     let Some((menu, root)) = focused else {
         return Ok(None);
     };
-    if root != target {
+    if window_ref(root) != target {
         return Ok(None);
     }
     let items = menu_items(
@@ -167,10 +166,17 @@ pub(super) fn find_in_window_menu(
 
 /// Focus changes seen, bumped by the WinEvent hook.
 static FOCUS_SEQ: AtomicU64 = AtomicU64::new(1);
-/// The latest focus check: the [`FOCUS_SEQ`] value it started from, and
-/// the top-level window whose in-window menu had the focus (0: the focus
-/// wasn't in an in-window menu). Written by the watcher and by picks.
-static LAST_CHECK: Mutex<(u64, isize)> = Mutex::new((0, 0));
+/// The latest focus check and whether the watcher is running (see
+/// [`FocusRecord`]). Written by the watcher and by picks.
+static LAST_CHECK: Mutex<FocusRecord> = Mutex::new(FocusRecord::new());
+
+fn focus_record() -> std::sync::MutexGuard<'static, FocusRecord> {
+    LAST_CHECK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn window_ref(h: HWND) -> WindowRef {
+    WindowRef(hwnd_to_key(h))
+}
 /// A check is scheduled on the watcher's thread.
 static CHECK_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -226,8 +232,13 @@ impl FocusWatcher {
                     tracing::warn!("focus watcher: SetWinEventHook failed; menus are checked at each pick");
                     return;
                 }
-                // The first check also warms this client up.
+                // Focus changes are counted from here on. Anything a pick
+                // recorded before couldn't see changes, so make it out of
+                // date, check (which also warms this client up), and only
+                // then trust recorded checks.
+                FOCUS_SEQ.fetch_add(1, Ordering::SeqCst);
                 check_focus(&automation);
+                focus_record().set_watching(true);
                 let mut msg = MSG::default();
                 // SAFETY: a plain message loop on this thread.
                 unsafe {
@@ -240,23 +251,13 @@ impl FocusWatcher {
                         DispatchMessageW(&msg);
                     }
                 }
+                // Not reached (nothing posts WM_QUIT here), but if the
+                // loop ever ends, stop trusting recorded checks.
+                focus_record().set_watching(false);
             });
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "couldn't start the focus watcher; menus are checked at each pick");
         }
-    }
-
-    /// What the watcher's last check found, if nothing has changed since:
-    /// `Some(Some(root))` when the focus was in an in-window menu of the
-    /// top-level window `root`, `Some(None)` when it wasn't. `None` when
-    /// the focus changed after the last check (or the watcher isn't
-    /// running): ask the app.
-    fn known() -> Option<Option<isize>> {
-        let (checked, root) = *LAST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
-        if checked != FOCUS_SEQ.load(Ordering::SeqCst) {
-            return None;
-        }
-        Some((root != 0).then_some(root))
     }
 }
 
@@ -280,20 +281,11 @@ unsafe extern "system" fn on_focus(
     }
 }
 
-/// Check the focus and record the result for [`FocusWatcher::known`].
+/// Check the focus and record the result for [`FocusRecord::known`].
 fn check_focus(automation: &UIAutomation) {
     let seq = FOCUS_SEQ.load(Ordering::SeqCst);
-    let root = focused_menu(automation).map_or(0, |(_, root)| root.0 as isize);
-    record_check(seq, root);
-}
-
-/// Record a focus check that started at focus change `seq`, unless a
-/// later one is already recorded.
-fn record_check(seq: u64, root: isize) {
-    let mut last = LAST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
-    if seq >= last.0 {
-        *last = (seq, root);
-    }
+    let root = focused_menu(automation).map(|(_, root)| window_ref(root));
+    focus_record().record(seq, root);
 }
 
 fn menu_item_condition(automation: &UIAutomation) -> uiautomation::Result<UICondition> {

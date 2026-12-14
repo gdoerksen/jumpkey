@@ -224,6 +224,16 @@ What it means for the design:
   records what it saw). With the focus in a menu of the target, the pick
   walks up to the nearest `Menu` below the first native window and reads
   its items.
+- The rule for trusting a recorded check is `app::menu::FocusRecord`
+  (core, tested): only while the watcher runs and until the count moves
+  on. Without the "while it runs" part, a watcher that failed to start
+  left the first pick's answer trusted forever (nothing counts changes),
+  so in-window menus were never found again. Known limits: a pick in the
+  gap between a focus change and its event reaching the watcher (longer
+  while the watcher's own check is blocked on a hung app) uses the old
+  answer and labels the window; and an app that raises only UIA focus
+  events, not `EVENT_OBJECT_FOCUS`, would never show its in-window menus
+  (VS Code raises both).
 - Tried and dropped: the focus check before the search on every pick
   (p50 +5.7 ms, lost the A/B by 3.3 ms); then on a helper thread alongside
   the search, collected after it (lost by 1.7 ms: on cache-served repeat

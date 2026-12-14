@@ -146,6 +146,64 @@ pub fn menu_candidates(windows: &[TopWindow], target: WindowRef) -> Vec<WindowRe
         .collect()
 }
 
+/// What a background focus watcher last saw, for deciding whether a pick
+/// can skip asking the app where the keyboard focus is (finding
+/// in-window menus; the Windows `FocusWatcher`).
+///
+/// The watcher counts focus changes; a check records the count it
+/// started from and what it found. A check's answer holds until the
+/// count moves on, and only while the watcher is running: with no
+/// watcher nothing counts the changes, so an answer recorded by a pick
+/// would otherwise be trusted forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusRecord {
+    watching: bool,
+    checked: u64,
+    menu_root: Option<WindowRef>,
+}
+
+impl FocusRecord {
+    /// Nothing recorded and no watcher yet.
+    pub const fn new() -> Self {
+        Self {
+            watching: false,
+            checked: 0,
+            menu_root: None,
+        }
+    }
+
+    /// The watcher is counting focus changes from now on (or, with
+    /// `false`, has stopped).
+    pub fn set_watching(&mut self, watching: bool) {
+        self.watching = watching;
+    }
+
+    /// Record a check that started at focus change `seq`: the top-level
+    /// window whose in-window menu had the focus, if any. An older check
+    /// than the one recorded is dropped (a pick's check and the
+    /// watcher's can finish in either order).
+    pub fn record(&mut self, seq: u64, menu_root: Option<WindowRef>) {
+        if seq >= self.checked {
+            self.checked = seq;
+            self.menu_root = menu_root;
+        }
+    }
+
+    /// The recorded answer if it still holds at focus change `seq`:
+    /// `Some(Some(root))` for a menu in `root`, `Some(None)` for no
+    /// menu. `None` when the focus has changed since, or no watcher is
+    /// running: ask the app.
+    pub fn known(&self, seq: u64) -> Option<Option<WindowRef>> {
+        (self.watching && self.checked == seq).then_some(self.menu_root)
+    }
+}
+
+impl Default for FocusRecord {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -412,5 +470,44 @@ mod tests {
         let c = menu_candidates(&windows, WindowRef(100));
         assert_eq!(c.len(), MAX_MENU_CANDIDATES);
         assert_eq!(c[0], WindowRef(1));
+    }
+
+    #[test]
+    fn with_no_watcher_a_recorded_focus_is_never_trusted() {
+        // The bug this guards against: a pick records what it saw, and
+        // with nothing counting focus changes, the count never moves on.
+        let mut r = FocusRecord::new();
+        r.record(1, None);
+        assert_eq!(r.known(1), None, "no watcher: always ask the app");
+        r.record(1, Some(WindowRef(7)));
+        assert_eq!(r.known(1), None);
+
+        r.set_watching(true);
+        assert_eq!(r.known(1), Some(Some(WindowRef(7))));
+        r.set_watching(false);
+        assert_eq!(r.known(1), None, "a stopped watcher counts nothing either");
+    }
+
+    #[test]
+    fn a_recorded_focus_holds_until_the_focus_changes() {
+        let mut r = FocusRecord::new();
+        r.set_watching(true);
+        assert_eq!(r.known(1), None, "nothing checked yet");
+        r.record(1, None);
+        assert_eq!(r.known(1), Some(None));
+        assert_eq!(r.known(2), None, "the focus changed since");
+        r.record(2, Some(WindowRef(7)));
+        assert_eq!(r.known(2), Some(Some(WindowRef(7))));
+    }
+
+    #[test]
+    fn an_older_check_never_replaces_a_newer_one() {
+        let mut r = FocusRecord::new();
+        r.set_watching(true);
+        r.record(5, Some(WindowRef(7)));
+        r.record(4, None); // started before the change to 5, finished after
+        assert_eq!(r.known(5), Some(Some(WindowRef(7))));
+        r.record(5, None); // the same change, checked again
+        assert_eq!(r.known(5), Some(None));
     }
 }
