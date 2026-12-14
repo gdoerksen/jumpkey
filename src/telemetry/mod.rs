@@ -435,6 +435,8 @@ mod schema_tests {
             modifier: element.then_some(PickModifier::None),
             researches: 0,
             gave_up: false,
+            submenus: 0,
+            menu_backs: 0,
         });
     }
 

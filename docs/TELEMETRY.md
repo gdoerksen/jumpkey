@@ -107,6 +107,8 @@ Milestones).
 | `search_queue_us` | How long the search waited for the worker (it runs one job at a time; a cancelled pick's search still finishes first). Element picker only, when the search finished. |
 | `reply_us` | How long the search's result waited for the main loop. |
 | `researches` | Times this pick searched again because the element picked was stale (gone, or moved with labels from the cache) when its action was about to run; 0 normally, at most 2. Each round adds a `search_job` and a `perform` span, and repeats the milestones from `enum_start` on. |
+| `submenus` | Submenus this pick went into (roadmap step 7b): a picked menu item opened a submenu and, with `[menus] auto_reshow` on, the pick searched again for it. Each adds a `search_job` with a `menu_wait` span, and repeats the milestones from `enum_start` on. |
+| `menu_backs` | Menu levels this pick closed with Backspace (nothing typed, labels on a menu). Each adds a `search_job` with a `menu_wait` span. |
 | `overlay_px` | Pixels in the overlay windows this pick drew into, cleared and handed to Windows on a full frame: the monitors with labels (one window per monitor since step 7a; before, the whole virtual desktop, #12). |
 | `overlay_activated` | The target window is elevated, so the keyboard hook can't see its keys and this pick's overlay took focus instead. |
 | `hook_install_us` | Time to start the pick's input on the input thread: install the keyboard and mouse hooks and the WinEvents, and read the held keys. |
@@ -140,10 +142,11 @@ milestones. Attributes:
 |---|---|---|
 | `refresh_layout` | Checking the keyboard layout, rebuilding the alphabet if it changed. | `rebuilt` |
 | `capture_ctx` | Snapshot of foreground window, cursor, monitor. | |
-| `search_job` | The search on the worker thread (parent of `menu_probe`, `menu_in_window` and `enumerate`). | `queue_us` |
+| `search_job` | The search on the worker thread (parent of `menu_probe`, `menu_in_window`, `menu_wait` and `enumerate`). | `queue_us` |
 | `menu_probe` | Looking for a menu open in the target's app in its own popup window, before the search (element picks with `label_only_menu` on). When it finds one, its items are the labels and there is no `enumerate`. `tries`: 2 when a Win32 menu was open but had no items yet, and it looked again after 60 ms. | `tries` |
 | `menu_windows` | Inside `menu_probe`: listing the target process's windows above it and searching the menu-like ones (floating popups) for menu items. | `candidates` |
 | `menu_in_window` | Looking for a menu drawn inside the window (VS Code), when `menu_probe` found no popup menu, before the search. If it finds one, its items are the labels and there is no `enumerate`. | |
+| `menu_wait` | A search after a step through the menus (a submenu opened, or Backspace closed a level): waiting for the open menu to change, then its items are the labels. `close_level`: Backspace, so Esc was sent to the app first. `polls`: looks at the open menu (one every 10 ms). `changed`: false when 500 ms passed with the same menu open, which was then labelled anyway. With no menu left, an `enumerate` follows. | `close_level`, `polls`, `changed` |
 | `menu_focus` | Inside `menu_in_window`: deciding from the background focus watcher whether the keyboard focus is in a menu. `checked_now`: the focus had changed since the watcher last looked, so this pick asked the app (a few ms). | `checked_now` |
 | `enum_windows` | Listing top-level windows for the window picker (main thread). | |
 | `enumerate` | Finding the elements (all scopes). | `cache` (`miss`, `hit`, `hit_rejected` = only the pre-warm worker's entry was fresh, so the window was walked again; active-window scope only), `collected` |

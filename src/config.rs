@@ -45,6 +45,25 @@ pub struct Config {
     /// Experiments (#35): config-file only, not in Settings, and may
     /// change or go away. Hot-reloaded.
     pub experimental: ExperimentalConfig,
+    /// Menus (roadmap step 7b). Config-file only; hot-reloaded.
+    pub menus: MenusConfig,
+}
+
+/// Menu behaviour (`[menus]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MenusConfig {
+    /// When a picked menu item opens a submenu, show labels on the
+    /// submenu at once (on by default). Off: the submenu opens and the
+    /// pick ends; press the hotkey again to pick in it. Needs
+    /// `[experimental] label_only_menu`.
+    pub auto_reshow: bool,
+}
+
+impl Default for MenusConfig {
+    fn default() -> Self {
+        Self { auto_reshow: true }
+    }
 }
 
 /// Experiments (`[experimental]`, #35). Hand-edited only; each one either
@@ -592,6 +611,14 @@ mod tests {
         }
         .motion();
         assert!(m.speed >= 1.0, "clamped");
+    }
+
+    #[test]
+    fn submenus_get_labels_unless_turned_off() {
+        let cfg = Config::default();
+        assert!(cfg.menus.auto_reshow);
+        let cfg: Config = toml::from_str("[menus]\nauto_reshow = false\n").unwrap();
+        assert!(!cfg.menus.auto_reshow);
     }
 
     #[test]

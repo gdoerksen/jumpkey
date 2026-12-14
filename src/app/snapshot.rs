@@ -21,7 +21,7 @@ use std::sync::Arc;
 use crate::layout_order;
 use crate::model::{Element, ElementId};
 
-use super::source::MenuKind;
+use super::source::{MenuKind, MenuSig};
 
 /// Identifies one snapshot in logs and telemetry. Never used to look
 /// anything up: the pairing of elements and handles is by ownership.
@@ -155,6 +155,27 @@ impl<H> Snapshot<H> {
         self.menu
     }
 
+    /// Which open menu these elements are the items of, by their
+    /// bounds (in any order): `None` when they aren't a menu's. See
+    /// [`MenuSig`].
+    pub fn menu_sig(&self) -> Option<MenuSig> {
+        self.menu?;
+        let mut edges: Vec<(i32, i32, i32, i32)> = self
+            .elements
+            .iter()
+            .map(|e| (e.bounds.x, e.bounds.y, e.bounds.width, e.bounds.height))
+            .collect();
+        edges.sort_unstable();
+        // FNV-1a: stable across runs and builds, unlike `DefaultHasher`.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for v in edges.iter().flat_map(|&(a, b, c, d)| [a, b, c, d]) {
+            for byte in v.to_le_bytes() {
+                h = (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        Some(MenuSig(h))
+    }
+
     /// The same snapshot, marked as the items of an open menu.
     pub fn in_menu(mut self, kind: MenuKind) -> Self {
         self.menu = Some(kind);
@@ -275,6 +296,22 @@ mod tests {
     fn snapshot(elements: Vec<Element>) -> Snapshot<Vec<&'static str>> {
         let names = vec!["corner", "middle", "far"];
         Snapshot::new(elements, names, false)
+    }
+
+    #[test]
+    fn a_menu_is_known_by_its_items_wherever_they_are_listed() {
+        let three = || vec![el(0, 0, 0), el(1, 95, 95), el(2, 295, 295)];
+        assert_eq!(snapshot(three()).menu_sig(), None, "not a menu");
+        let a = snapshot(three()).in_menu(MenuKind::Popup);
+        let mut b = snapshot(three()).in_menu(MenuKind::Popup);
+        b.sort_by_proximity((300, 300));
+        assert!(a.menu_sig().is_some());
+        assert_eq!(a.menu_sig(), b.menu_sig(), "order doesn't matter");
+        let other =
+            snapshot(vec![el(0, 0, 0), el(1, 95, 95), el(2, 295, 296)]).in_menu(MenuKind::Popup);
+        assert_ne!(a.menu_sig(), other.menu_sig(), "one item elsewhere");
+        let fewer = snapshot(vec![el(0, 0, 0), el(1, 95, 95)]).in_menu(MenuKind::Popup);
+        assert_ne!(a.menu_sig(), fewer.menu_sig());
     }
 
     #[test]

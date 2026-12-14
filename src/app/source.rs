@@ -51,6 +51,31 @@ pub struct SearchRequest {
     /// that menu if there is one (roadmap step 7b, the experimental
     /// `label_only_menu` setting). See [`super::menu`].
     pub menus: bool,
+    /// When a pick opens a submenu, label the submenu (`[menus]
+    /// auto_reshow`). Only with [`Self::menus`].
+    pub follow_submenus: bool,
+    /// A search that follows a step through the menus: wait until the
+    /// open menu is no longer [`MenuWait::from`], then label it (see
+    /// [`super::menu::search_for_pick`]). `None` for a pick's own search.
+    pub menu_wait: Option<MenuWait>,
+}
+
+/// Identifies an open menu by what is on screen: its items' bounds. Two
+/// searches of the same open menu give the same value; its submenu, or
+/// the menu it came from, a different one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MenuSig(pub u64);
+
+/// A step through the menus a search waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuWait {
+    /// The menu whose labels showed before the step (`None`: they were
+    /// not on a menu, as when a menu-bar item was picked). The search
+    /// waits for the open menu to be another one.
+    pub from: Option<MenuSig>,
+    /// Close the innermost menu first (Backspace with nothing typed):
+    /// see [`ElementSource::close_menu_level`].
+    pub close_level: bool,
 }
 
 /// What [`ElementSource::perform`] checks before acting: that the
@@ -164,6 +189,10 @@ pub enum ActionPath {
     Typed,
     /// The element's container scrolled.
     Scrolled,
+    /// A menu item with a submenu: the submenu was opened (expanded)
+    /// rather than the item invoked. The pick goes on into the submenu
+    /// when [`SearchRequest::follow_submenus`] is set.
+    Submenu,
 }
 
 impl ActionPath {
@@ -178,6 +207,7 @@ impl ActionPath {
                 | Self::ExpandCollapse
                 | Self::LegacyDefaultAction
                 | Self::MouseFallback
+                | Self::Submenu
         )
     }
 }
@@ -248,6 +278,15 @@ pub trait ElementSource {
     ) -> anyhow::Result<Option<Snapshot<Self::Handle>>> {
         let _ = ctx;
         Ok(None)
+    }
+
+    /// Close the innermost open menu of `ctx.target`'s app (a submenu,
+    /// or the menu itself when it has none open), the way the user would
+    /// with Esc. Returns before the menu has closed; the search that
+    /// follows waits for it. The default does nothing.
+    fn close_menu_level(&mut self, ctx: &PickContext) -> anyhow::Result<()> {
+        let _ = ctx;
+        Ok(())
     }
 }
 
@@ -352,6 +391,8 @@ mod tests {
             },
             fresh: false,
             menus: false,
+            follow_submenus: false,
+            menu_wait: None,
         }
     }
 

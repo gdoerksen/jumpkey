@@ -918,6 +918,11 @@ impl ElementSource for WindowsBackend {
         menu::find_in_window_menu(&self.automation, ctx)
     }
 
+    /// See [`menu::close_menu_level`]: Esc, to the app.
+    fn close_menu_level(&mut self, ctx: &PickContext) -> anyhow::Result<()> {
+        menu::close_menu_level(ctx)
+    }
+
     /// With a [`PreCheck`], first re-reads where the element is (one
     /// cross-process call) and compares it with where its label was
     /// drawn, allowing [`move_tolerance`] for the monitor's scaling.
@@ -950,7 +955,8 @@ impl ElementSource for WindowsBackend {
             }
             now
         };
-        match perform_on(el, id, action, now) {
+        let role = chosen.element().role;
+        match perform_on(el, id, role, action, now) {
             Ok(path) => Outcome::Done(path),
             Err(e) => Outcome::failed(&e),
         }
@@ -1133,6 +1139,7 @@ pub fn set_uia_timeouts(
 fn perform_on(
     el: &UIElement,
     id: ElementId,
+    role: Role,
     action: &Action,
     known: Option<Bounds>,
 ) -> anyhow::Result<ActionPath> {
@@ -1142,7 +1149,17 @@ fn perform_on(
         // accessibility hooks. Mouse-click is the explicit last resort
         // for legacy controls that don't expose any pattern.
         Action::Invoke => {
-            let path = invoke_smart(el).context("invoking element failed")?;
+            // A menu item with a submenu: open the submenu (Win32 items
+            // also have Invoke, which wouldn't).
+            let submenu = if role == Role::MenuItem {
+                open_submenu(el)
+            } else {
+                None
+            };
+            let path = match submenu {
+                Some(path) => path,
+                None => invoke_smart(el).context("invoking element failed")?,
+            };
             tel_record_current!("invoke_path", tracing::field::debug(path));
             if path == ActionPath::MouseFallback {
                 tracing::warn!(?id, "no UIA pattern matched; used mouse-click fallback");
@@ -1663,6 +1680,30 @@ fn click_at(
 
     tracing::debug!(?button, count, cx, cy, "synthesized click via SendInput");
     Ok(())
+}
+
+/// Open the submenu of a menu item that has one (roadmap step 7b):
+/// `ActionPath::Submenu`, or `None` for an item without a submenu
+/// (leaves have no ExpandCollapse pattern; the menus spike) or one that
+/// wouldn't open. An item whose submenu is already open is gone into as
+/// it is. One cross-process call for a leaf, read live: the search
+/// doesn't fetch the state, so ordinary picks pay nothing for it.
+fn open_submenu(el: &UIElement) -> Option<ActionPath> {
+    use uiautomation::types::ExpandCollapseState;
+    let p = el.get_pattern::<UIExpandCollapsePattern>().ok()?;
+    match p.get_state().ok()? {
+        ExpandCollapseState::Collapsed | ExpandCollapseState::PartiallyExpanded => {
+            match p.expand() {
+                Ok(()) => Some(ActionPath::Submenu),
+                Err(e) => {
+                    tracing::debug!(error = %e, "expanding a menu item failed; invoking it");
+                    None
+                }
+            }
+        }
+        ExpandCollapseState::Expanded => Some(ActionPath::Submenu),
+        ExpandCollapseState::LeafNode => None,
+    }
 }
 
 /// Try every UIA pattern that could plausibly "invoke" `el`, in order of

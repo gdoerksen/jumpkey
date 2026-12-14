@@ -164,6 +164,47 @@ pub(super) fn find_in_window_menu(
     Ok(Some(merged_snapshot(items).in_menu(MenuKind::InWindow)))
 }
 
+/// Close the innermost menu open in `ctx.target`'s app: an Esc key
+/// press, which every menu shape the spike saw takes as "close this
+/// level" (Win32, Chromium, XAML, WinUI and VS Code). Tagged as
+/// jumpkey's own input, so the pick's keyboard hook lets it through.
+/// Only sent while the target is still the foreground window, so the
+/// key can't reach another app.
+pub(super) fn close_menu_level(ctx: &PickContext) -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VK_ESCAPE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let Some(target) = ctx.target else {
+        anyhow::bail!("no target window");
+    };
+    // SAFETY: plain queries.
+    let front = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
+    if window_ref(front) != target {
+        anyhow::bail!("the target is no longer in front");
+    }
+    let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_ESCAPE,
+                wScan: 0x01,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: super::JUMPKEY_INPUT_TAG,
+            },
+        },
+    };
+    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+    // SAFETY: `inputs` is a valid array of INPUT for the call.
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        anyhow::bail!("SendInput sent {sent} of {} events", inputs.len());
+    }
+    Ok(())
+}
+
 /// Focus changes seen, bumped by the WinEvent hook.
 static FOCUS_SEQ: AtomicU64 = AtomicU64::new(1);
 /// The latest focus check and whether the watcher is running (see

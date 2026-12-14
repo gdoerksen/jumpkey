@@ -177,6 +177,8 @@ pub struct Runtime {
     hint_order: HintOrder,
     /// Label only an open menu (`[experimental] label_only_menu`).
     label_only_menu: bool,
+    /// Label the submenu a pick opens (`[menus] auto_reshow`).
+    auto_reshow: bool,
 }
 
 impl Runtime {
@@ -191,6 +193,7 @@ impl Runtime {
             scope_mode: config.scope.mode,
             hint_order: config.hints.order,
             label_only_menu: config.experimental.label_only_menu,
+            auto_reshow: config.menus.auto_reshow,
         }
     }
 
@@ -518,6 +521,8 @@ impl Shell {
             ctx: PickContext::default(),
             fresh: false,
             menus: self.runtime.label_only_menu,
+            follow_submenus: self.runtime.auto_reshow,
+            menu_wait: None,
         };
         if driver.machine().live_kind() == Some(kind) {
             // Closes the pick that's showing: no trace, no context.
@@ -663,6 +668,13 @@ impl Shell {
         }) {
             Ok(hook) => {
                 trace.hook_installed(hook.install_us());
+                // A step through the menus: the user is typing labels,
+                // and a letter that reached the app now would pick one
+                // of its menu items by its accelerator. Swallow keys as
+                // if the labels showed (they are dropped meanwhile).
+                if req.search.menu_wait.is_some() {
+                    hook.set_picking(self.activate_overlay);
+                }
                 self.pick_input = Some(hook);
                 self.pick_input_req = Some(req.id);
             }
