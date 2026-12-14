@@ -18,6 +18,12 @@ pub mod ipc;
 pub mod keyboard_layout;
 pub(crate) mod label_text;
 mod menu;
+
+/// Start the background focus watcher that finds in-window menus
+/// (roadmap step 7b; see `menu::start_focus_watcher`). Idempotent.
+pub fn start_focus_watcher() {
+    menu::start_focus_watcher();
+}
 pub mod notification;
 pub mod overlay;
 pub mod prewarm;
@@ -895,13 +901,21 @@ impl ElementSource for WindowsBackend {
         self.search_scope(req)
     }
 
-    /// See [`menu`]: popup windows of the target's process above it,
-    /// then the menu the keyboard focus is in.
+    /// See [`menu`]: popup windows of the target's process above it.
     fn find_open_menu(
         &mut self,
         ctx: &PickContext,
     ) -> anyhow::Result<crate::app::MenuProbe<UiaHandle>> {
         menu::find_open_menu(&self.automation, ctx)
+    }
+
+    /// See [`menu`]: the menu the keyboard focus is in, known from the
+    /// focus watcher.
+    fn find_in_window_menu(
+        &mut self,
+        ctx: &PickContext,
+    ) -> anyhow::Result<Option<Snapshot<UiaHandle>>> {
+        menu::find_in_window_menu(&self.automation, ctx)
     }
 
     /// With a [`PreCheck`], first re-reads where the element is (one

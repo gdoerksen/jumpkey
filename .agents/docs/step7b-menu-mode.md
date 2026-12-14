@@ -198,17 +198,46 @@ What it means for the design:
 
 ## PR 1 as built (2026-12-14)
 
-- Core `app::menu`: `search_for_pick` runs before every element search on the
-  worker. With `SearchRequest::menus` (the experimental `label_only_menu`,
-  default on) and a target window, it asks the backend for an open menu;
-  found → only its items, tagged with `MenuKind` (telemetry `menu_source`);
-  open but no items yet → ask once more after 60 ms; otherwise the usual
-  search. `menu_candidates` (pure) picks the target process's shown windows
-  above the target, shadows left out, at most 6.
-- Windows `windows::menu`: candidates in z-order, first one with enabled,
-  sized `MenuItem`s wins (`Popup`); else the focus fast path: one cached call,
-  and only a focused `MenuItem`/`Menu` walks up to the nearest `Menu` below
-  the first native window, which must be the target's (`InWindow`); else
-  `Empty` if the Win32 menu-mode flags are set.
+- Core `app::menu::search_for_pick`, run by the worker for every element
+  search when `SearchRequest::menus` (the experimental `label_only_menu`,
+  default on) and a target window are set, all before the search:
+  1. `find_open_menu`: popup menus. Found → only its items (tagged
+     `MenuKind::Popup`, telemetry `menu_source`); a Win32 menu open with
+     no items yet → ask once more after 60 ms.
+  2. `find_in_window_menu`: a menu drawn inside the window. Found → only
+     its items (`MenuKind::InWindow`).
+  3. Otherwise the usual search.
+- `menu_candidates` (pure): the target process's windows above it that are
+  shown, `WS_POPUP`, and no-activate or topmost (every menu window seen is;
+  Vivaldi's small non-popup windows and a fresh Edge profile's bubble
+  aren't, and searching those cost ~9 ms a pick); shadows left out; ≤ 6.
+- Windows `windows::menu`: candidates in z-order, the first with enabled,
+  sized `MenuItem`s wins.
+- In-window menus: UIA `GetFocusedElement` costs 1.7–4 ms whatever the app
+  (measured), too much for every pick. `FocusWatcher` (a thread with its
+  own UIA client, started with jumpkey when `label_only_menu` is on, and
+  checking once at start) hooks `EVENT_OBJECT_FOCUS` out of context and,
+  30 ms after a change, checks
+  whether the focus is on a `MenuItem`/`Menu` (one cached call) and which
+  top-level window holds it. A pick reads that answer for free; only when
+  the focus changed since the last check does it ask the app itself (and
+  records what it saw). With the focus in a menu of the target, the pick
+  walks up to the nearest `Menu` below the first native window and reads
+  its items.
+- Tried and dropped: the focus check before the search on every pick
+  (p50 +5.7 ms, lost the A/B by 3.3 ms); then on a helper thread alongside
+  the search, collected after it (lost by 1.7 ms: on cache-served repeat
+  presses the search is faster than the focus check, and the app being
+  asked slows down).
+- Started on the first pick, the watcher made that pick ask the app
+  itself: p95 15 ms, once 1.2 s (a new UIA client's first focus query).
+  Hence the start with jumpkey.
+- Windows above the target are found by walking up from it
+  (`GetWindow(GW_HWNDPREV)`), not with `EnumWindows`, which copies the
+  whole desktop's window list first (0.7 ms → 0.13 ms). The UIA cache
+  request and condition are built only when a candidate exists.
+- Cost on ordinary picks (3 scenarios × 2 patterns × 10): `menu_probe` p50
+  0.22 ms, p95 0.86 ms; `menu_in_window` p50 0.00, p95 0.02 ms. The first
+  version cost p50 5.7 ms, p95 17.6 ms.
 - Checks: `menu-labels-win32`, `menu-in-window` (a `role=menu` in
   `check.html`, the VS Code shape), `menu-popup-chromium`.

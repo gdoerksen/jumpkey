@@ -140,8 +140,11 @@ milestones. Attributes:
 |---|---|---|
 | `refresh_layout` | Checking the keyboard layout, rebuilding the alphabet if it changed. | `rebuilt` |
 | `capture_ctx` | Snapshot of foreground window, cursor, monitor. | |
-| `search_job` | The search on the worker thread (parent of `menu_probe` and `enumerate`). | `queue_us` |
-| `menu_probe` | Looking for a menu open in the target's app, before the search (element picks with `label_only_menu` on). When it finds one, its items are the labels and there is no `enumerate`. `tries`: 2 when a menu was open but had no items yet, and it looked again after 60 ms. | `tries` |
+| `search_job` | The search on the worker thread (parent of `menu_probe`, `menu_in_window` and `enumerate`). | `queue_us` |
+| `menu_probe` | Looking for a menu open in the target's app in its own popup window, before the search (element picks with `label_only_menu` on). When it finds one, its items are the labels and there is no `enumerate`. `tries`: 2 when a Win32 menu was open but had no items yet, and it looked again after 60 ms. | `tries` |
+| `menu_windows` | Inside `menu_probe`: listing the target process's windows above it and searching the menu-like ones (floating popups) for menu items. | `candidates` |
+| `menu_in_window` | Looking for a menu drawn inside the window (VS Code), when `menu_probe` found no popup menu, before the search. If it finds one, its items are the labels and there is no `enumerate`. | |
+| `menu_focus` | Inside `menu_in_window`: deciding from the background focus watcher whether the keyboard focus is in a menu. `checked_now`: the focus had changed since the watcher last looked, so this pick asked the app (a few ms). | `checked_now` |
 | `enum_windows` | Listing top-level windows for the window picker (main thread). | |
 | `enumerate` | Finding the elements (all scopes). | `cache` (`miss`, `hit`, `hit_rejected` = only the pre-warm worker's entry was fresh, so the window was walked again; active-window scope only), `collected` |
 | `list_windows` | Listing and planning top-level windows (multi-window scopes). | `candidates`, `planned` |

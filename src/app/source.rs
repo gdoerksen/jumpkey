@@ -227,13 +227,27 @@ pub trait ElementSource {
     /// Carry out `action` on the chosen element.
     fn perform(&self, chosen: &Chosen<Self::Handle>, action: &Action, check: PreCheck) -> Outcome;
 
-    /// Look for a menu open in the app of `ctx.target`, and if there is
-    /// one, its items (never from the cache: a menu's items exist only
-    /// while it is open). Backends without menu support keep the
-    /// default, which finds none.
+    /// Look for a menu open in the app of `ctx.target` in its own popup
+    /// window, and if there is one, its items (never from the cache: a
+    /// menu's items exist only while it is open). Asked before the
+    /// search, so it must be cheap when no menu is open. Backends
+    /// without menu support keep the default, which finds none.
     fn find_open_menu(&mut self, ctx: &PickContext) -> anyhow::Result<MenuProbe<Self::Handle>> {
         let _ = ctx;
         Ok(MenuProbe::None)
+    }
+
+    /// The items of a menu drawn inside the target's window (VS Code's),
+    /// if one is open. Asked when [`Self::find_open_menu`] found no popup
+    /// menu, before the search, so it too must be cheap when no menu is
+    /// open (the Windows backend keeps track of the focus in the
+    /// background to answer that without asking the app).
+    fn find_in_window_menu(
+        &mut self,
+        ctx: &PickContext,
+    ) -> anyhow::Result<Option<Snapshot<Self::Handle>>> {
+        let _ = ctx;
+        Ok(None)
     }
 }
 

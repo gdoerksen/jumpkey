@@ -365,7 +365,18 @@ impl Shell {
         if let Err(e) = shell.resolve_scroll_keys() {
             notify_scroll_keys_error(&e, "Scroll mode uses its default keys");
         }
+        shell.start_menu_watch();
         shell
+    }
+
+    /// With `label_only_menu` on, start watching the keyboard focus for
+    /// in-window menus (roadmap step 7b), so the first pick doesn't pay
+    /// for it. Starting it again does nothing; it isn't stopped when the
+    /// setting is turned off (it then costs a check per focus change).
+    fn start_menu_watch(&self) {
+        if self.runtime.label_only_menu {
+            crate::windows::start_focus_watcher();
+        }
     }
 
     /// Resolve `[scroll.keys]` through the current layout into
@@ -921,6 +932,7 @@ impl Shell {
     ///      `Config`.
     fn apply_config(&mut self, new_config: &Config, announce: bool) {
         self.runtime = Runtime::new(new_config);
+        self.start_menu_watch();
 
         crate::cache::with_cache(&self.cache, |c| {
             c.reconfigure(
