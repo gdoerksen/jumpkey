@@ -6,7 +6,7 @@ to think like a software architect.
 
 jumpkey is a Windows keyboard-navigation overlay in Rust: one package with
 a library (internal, not a public API, not published) and the `jumpkey`
-binary. It's a fork of rsaz/keyhop.
+binary. It started as a fork of rsaz/keyhop and is now independent.
 
 ### The one rule
 
@@ -16,63 +16,21 @@ APIs; anything else Windows-only goes behind `cfg(windows)`. When adding
 logic, put the decision-making in the core and keep `src/windows/` as thin
 OS plumbing, so it can be tested with fakes.
 
-### Platform-free core (`src/`)
+### Finding your way
 
-- `hint.rs`: `HintEngine`, label generation (shortest-first, finger rules).
-- `alphabet_presets.rs`: resolves `[hints]` config into the final alphabet.
-- `keyboard.rs`: physical key positions, layouts and geometry (which finger
-  types which key).
-- `layout_order.rs`: orders elements so the shortest labels land
-  center-out, from the cursor, or in reading order.
-- `app/`: the pick flow as a state machine.
-  - `machine.rs`: the machine, which emits `Effect`s.
-  - `driver.rs`: runs the machine against the platform's `Ports`.
-  - `source.rs`: the `ElementSource` contract a backend implements.
-  - `worker.rs`: the thread that owns the source.
-  - `snapshot.rs`: one search's results.
-  - `pick.rs`: matches typed keys against labels.
-  - `keys.rs`: which keys a pick takes.
-  - `hints.rs`: what the overlay draws.
-  - `layout.rs`: badge placement.
-  - `anchor.rs`: center point and which monitor.
-  - `regression.rs`: end-to-end tests.
-- `scroll.rs`: scroll mode's key logic and motion model.
-- `keymap.rs`: rebindable keys (scroll mode now, menu mode next).
-- `input.rs`: platform-neutral key events and `KeyTracker`.
-- `config.rs`: `config.toml` types, defaults and validation.
-- `cache.rs`: per-window search cache with a TTL.
-- `model.rs`, `action.rs`: `Element` and `Action` types.
-- `telemetry/`: pick timing to JSONL, behind the `telemetry` feature (see
-  `docs/TELEMETRY.md`).
+Every source file opens with a `//!` summary, so
+`grep -r -m1 '^//!' src` gives a map of the code. The layout in brief:
 
-### Windows backend (`src/windows/`)
-
-- `shell.rs`: `Shell` implements the core's `Ports`. It owns the config,
-  hotkeys, tray, overlay and scroll session, and hot-applies config
-  (`apply_config`).
-- `mod.rs`: the UI Automation `ElementSource`, including Chromium
-  accessibility activation and the one-call tree fetch.
-- `overlay.rs`, `label_text.rs`: per-monitor layered overlay windows and
-  DirectWrite label drawing.
-- `input/`: the input thread with the `WH_KEYBOARD_LL` / `WH_MOUSE_LL`
-  hooks (pick and scroll filters).
-- `scroll/`: scroll mode's OS side.
-  - `session.rs`: one scroll session.
-  - `engine.rs`: wheel-input worker thread.
-  - `areas.rs`: finds scrollable areas (UIA).
-  - `indicator.rs`: the outline and digit badges.
-- `hotkey.rs`: global hotkeys and the chord parser.
-- `keyboard_layout.rs`: reads the OS layout; scancode to key.
-- `window_picker.rs`: the window picker.
-- `settings_window.rs`: the Win32 Settings dialog.
-- `tray.rs`, `notification.rs`: tray icon and user-facing notifications.
-- `prewarm.rs`: background cache warming.
-- `config_watcher.rs`: watches `config.toml` and posts a reload.
-- `elevation.rs`: detects admin windows that hooks can't reach.
-- `startup.rs`: the HKCU Run key.
-- `single_instance.rs`: the single-instance mutex.
-- `ipc.rs`: `--close` support.
-- `walk_dump.rs`, `bench_labels.rs`: JSONL dumps used by pick-bench checks.
+- `src/` (platform-free core): hint labels (`hint.rs`,
+  `alphabet_presets.rs`, `keyboard.rs`, `layout_order.rs`), scroll mode's
+  logic (`scroll.rs`, `keymap.rs`, `input.rs`), config, cache and the
+  shared types.
+- `src/app/`: the pick flow as a state machine. `machine.rs` emits
+  `Effect`s, `driver.rs` runs them against the platform's `Ports`, and
+  `source.rs` is the `ElementSource` contract a backend implements.
+- `src/windows/`: Win32 plumbing. `shell.rs` (`Shell`) implements `Ports`
+  and owns the config, hotkeys, tray, overlay and scroll session; `mod.rs`
+  is the UI Automation `ElementSource`.
 - `src/main.rs`: flags, single-instance guard, message loop.
 
 ### Threads (Windows)
@@ -102,6 +60,29 @@ Never block the main thread or the hook callbacks on UIA calls.
 - `wix/`: MSI source. `Scripts.toml`: `cargo script` tasks (`msi`,
   `check-linux`, `pick-bench`, ...). `.github/workflows/`: `ci.yml`,
   `release.yml`.
+
+### Adding a config setting
+
+Nothing checks that one new field reaches every place it needs. Touch all
+of these:
+
+1. `src/config.rs`: the field, its default and serde attributes.
+2. `src/windows/settings_window.rs`, if it's in the dialog: create the
+   control in `show`, read it back in `collect_config`, and check it in
+   `validate` if it can be invalid.
+3. `Shell::apply_config` in `src/windows/shell.rs`: push it into the
+   live subsystem. Skipping this makes a setting that only applies after
+   a restart.
+4. `src/windows/tray.rs`, if the tray shows it (hotkeys do).
+5. `docs/CONFIGURATION.md` and `CHANGELOG.md`.
+
+### Running jumpkey to test
+
+Only one jumpkey runs per Windows session. A second copy prints
+"already running" and exits, so `cargo run` does nothing while the
+owner's everyday jumpkey is running. Ask before closing it, then run
+`jumpkey --close`. On the bench machine PowerToys holds the default
+chords, so use other hotkeys there.
 
 ### User docs to keep in sync
 
