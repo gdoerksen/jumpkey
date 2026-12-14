@@ -401,7 +401,7 @@ pub fn show(initial: &Config) -> Result<Option<Config>> {
         let hwnd = CreateWindowExW(
             ex_style,
             class_name,
-            w!("jumpkey Settings"),
+            w!("Jumpkey Settings"),
             style,
             x,
             y,
@@ -420,17 +420,39 @@ pub fn show(initial: &Config) -> Result<Option<Config>> {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
 
-        // Modal message pump: only this window's messages drive the loop,
-        // so the caller's main message loop is paused for the dialog's
-        // lifetime — exactly the modal behaviour the user expects.
+        // Modal message pump: the caller's main message loop is paused
+        // for the dialog's lifetime. The loop ends when the window is
+        // gone (Save, Cancel, Esc, the close box all destroy it).
+        //
+        // It pumps every message on the thread, so it also receives the
+        // WM_QUIT that `jumpkey --close` or the tray's Quit posts. That
+        // quit is for the whole app: close the dialog without saving and
+        // post it again for the main loop (issue #8; before, this loop
+        // took it, the dialog stayed open and jumpkey kept running).
         let mut msg = MSG::default();
+        let mut quit = None;
         loop {
             let r = GetMessageW(&mut msg, None, 0, 0);
-            if r.0 == 0 || r.0 == -1 {
+            if r.0 == -1 {
+                break;
+            }
+            if r.0 == 0 {
+                quit = Some(msg.wParam.0 as i32);
                 break;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if !IsWindow(hwnd).as_bool() {
+                break;
+            }
+        }
+        if let Some(code) = quit {
+            tracing::info!("quit while Settings was open: closing it unsaved");
+            if IsWindow(hwnd).as_bool() {
+                let _ = DestroyWindow(hwnd);
+            }
+            STATE.with(|s| s.borrow_mut().take());
+            PostQuitMessage(code);
         }
 
         // Clear the global tracking when window closes
@@ -1630,10 +1652,10 @@ unsafe extern "system" fn window_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
+        // The pump in `show` ends when the window is gone; posting a quit
+        // here would reach the main loop if the dialog closed some other
+        // way, and stop jumpkey.
+        WM_DESTROY => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
