@@ -1,0 +1,61 @@
+### Vivaldi · main menu
+
+- probe before opening: flags -, above 0 [-]
+- opened (way 1), events from the open key: move-win@26(2) show-win@27(2) menustart@32(1) popupstart@32(1)
+- probe with the menu open (570 µs): flags -, menu owner is target false, above 2 [Chrome_WidgetWin_2, SysShadow]
+- UIA focus: Some(Document) (Chrome)
+- menu: popup #0 of 2 (Chrome_WidgetWin_2) MenuItem · framework Win32 · found in 6.6 ms
+- items: 9 · C7 E0 P0 L0 none2 · inv2 · off0 · live reads 3.6 ms
+- prefetched search: 6.6 ms · C7 E0 P0 L0 none2 · inv0 · off0
+- submenu: Expand() 11.7 ms · new window (Chrome_WidgetWin_2) · appeared 12 ms · settled (30 ms rule) 44 ms · last move 12 ms (0 moves)
+- submenu signals: focus@1(1) move-win@4(2) show-win@6(2) popupstart@11(1) state@11(1) · popupstart 11 ms · item state after Expanded · flags after -
+- submenu items: 14 MenuItem (C1 E0 P0 L0 none13 · inv13 · off0)
+
+### Vivaldi · page context
+
+- probe before opening: flags -, above 0 [-]
+- opened (way 1), events from the open key: focus@12(1) move-win@241(2) show-win@244(1) menustart@245(1) popupstart@245(1)
+- probe with the menu open (341 µs): flags -, menu owner is target false, above 1 [Chrome_WidgetWin_1]
+- UIA focus: Some(Document) (Chrome)
+- menu: popup #0 of 1 (Chrome_WidgetWin_1) MenuItem · framework Win32 · found in 5.2 ms
+- items: 9 · C2 E0 P0 L0 none7 · inv7 · off0 · live reads 2.0 ms
+- prefetched search: 5.5 ms · C2 E0 P0 L0 none7 · inv0 · off0
+- submenu: Expand() 6.6 ms · new window (Chrome_WidgetWin_1) · appeared 7 ms · settled (30 ms rule) 37 ms · last move 7 ms (0 moves)
+- submenu signals: focus@1(1) move-win@2(2) show-win@4(1) popupstart@6(1) state@6(1) · popupstart 6 ms · item state after Expanded · flags after -
+- submenu items: 2 MenuItem (C0 E0 P0 L0 none2 · inv2 · off0)
+
+### Vivaldi · tab context
+
+- probe before opening: flags -, above 0 [-]
+- opened (way 1), events from the open key: state@10(5) show-obj@11(1) move-win@126(2) menustart@129(1) popupstart@129(1) show-win@129(1)
+- probe with the menu open (327 µs): flags -, menu owner is target false, above 1 [Chrome_WidgetWin_1]
+- UIA focus: Some(Document) (Chrome)
+- menu: popup #0 of 1 (Chrome_WidgetWin_1) MenuItem · framework Win32 · found in 6.2 ms
+- items: 12 · C5 E0 P0 L0 none7 · inv7 · off0 · live reads 2.4 ms
+- prefetched search: 5.4 ms · C5 E0 P0 L0 none7 · inv0 · off0
+- submenu: Expand() 6.8 ms · new window (Chrome_WidgetWin_1) · appeared 7 ms · settled (30 ms rule) 37 ms · last move 7 ms (0 moves)
+- submenu signals: focus@1(1) move-win@2(2) show-win@4(1) popupstart@6(1) state@6(1) · popupstart 6 ms · item state after Expanded · flags after -
+- submenu items: 4 MenuItem (C0 E0 P0 L0 none4 · inv4 · off0)
+
+### Vivaldi · <select>
+
+- probe before opening: flags -, above 0 [-]
+- opened (way 1), events from the open key: focus@11(2) move-win@183(7) show-win@186(2) state@189(5)
+- probe with the menu open (392 µs): flags -, menu owner is target false, above 1 [Chrome_WidgetWin_1]
+- UIA focus: Some(ListItem) (Chrome)
+- window-wide ListItem count: 0 before → 4 with it open
+- menu: NOT FOUND by UIA
+- focus ancestors: Some(ListItem) < Some(ComboBox) < Some(Group) < Some(Document) < Some(Pane) < Some(Pane) < Some(Pane) < Some(Pane) < Some(Window) < Some(Pane)
+- window above #0 (Chrome_WidgetWin_1): Some(Pane)×2
+
+### Vivaldi · address suggestions
+
+- probe before opening: flags -, above 0 [-]
+- not detected as open after 1 way(s); looking anyway. Events: state@9(9) show-obj@21(2) focus@24(1)
+- probe with the menu open (870 µs): flags -, menu owner is target false, above 0 [-]
+- UIA focus: Some(Edit) (Chrome)
+- window-wide ListItem count: 0 before → 12 with it open
+- menu: NOT FOUND by UIA
+- focus ancestors: Some(Edit) < Some(ToolBar) < Some(Group) < Some(Group) < Some(Document) < Some(Pane) < Some(Pane) < Some(Pane) < Some(Pane) < Some(Window) < Some(Pane)
+
+written to C:\Users\gramd\source\repos\keyhop\target/step7b-spike\results.md

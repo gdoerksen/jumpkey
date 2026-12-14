@@ -1,0 +1,25 @@
+### Windows Terminal · new-tab dropdown
+
+- probe before opening: flags -, above 0 [-]
+- opened (way 2), events from the open key: focus@0(7) popupstart@123(1) show-win@125(1) move-win@140(2) state@142(1) show-obj@147(42)
+- probe with the menu open (586 µs): flags -, menu owner is target false, above 1 [Xaml_WindowedPopupClass]
+- UIA focus: Some(MenuItem) (XAML)
+- menu: popup #0 of 1 (Xaml_WindowedPopupClass) MenuItem · framework XAML · found in 6.1 ms
+- items: 10 · C0 E0 P0 L0 none10 · inv10 · off0 · live reads 2.3 ms
+- prefetched search: 4.2 ms · C0 E0 P0 L0 none10 · inv0 · off0
+- submenu: no visible Collapsed item to expand
+
+### Windows Terminal · tab context
+
+- probe before opening: flags -, above 0 [-]
+- opened (way 1), events from the open key: focus@126(4) popupstart@128(1) show-win@130(1) move-win@138(1) show-obj@141(29)
+- probe with the menu open (433 µs): flags -, menu owner is target false, above 1 [Xaml_WindowedPopupClass]
+- UIA focus: Some(MenuItem) (XAML)
+- menu: popup #0 of 1 (Xaml_WindowedPopupClass) MenuItem · framework XAML · found in 5.3 ms
+- items: 9 · C2 E0 P0 L0 none7 · inv7 · off0 · live reads 1.8 ms
+- prefetched search: 4.0 ms · C2 E0 P0 L0 none7 · inv0 · off0
+- submenu: Expand() 5.8 ms · new window (Xaml_WindowedPopupClass) · appeared 11 ms · settled (30 ms rule) 42 ms · last move 11 ms (0 moves)
+- submenu signals: focus@1(3) show-win@4(1) state@5(1) move-win@10(1) show-obj@12(9) · popupstart - ms · item state after Expanded · flags after -
+- submenu items: 3 MenuItem (C0 E0 P0 L0 none3 · inv3 · off0)
+
+written to C:\Users\gramd\source\repos\keyhop\target/step7b-spike\results.md

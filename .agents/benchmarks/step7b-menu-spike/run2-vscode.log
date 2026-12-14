@@ -1,0 +1,25 @@
+### VS Code · menu bar File
+
+- probe before opening: flags -, above 0 [-]
+- opened (way 1), events from the open key: focus@102(1) show-obj@102(9) state@102(2)
+- probe with the menu open (494 µs): flags -, menu owner is target false, above 0 [-]
+- UIA focus: Some(MenuItem) (Chrome)
+- menu: focus → Menu ancestor (up 1) MenuItem · framework Chrome · found in 6.8 ms
+- items: 20 · C4 E0 P0 L0 none16 · inv16 · off19 · live reads 6.5 ms
+- prefetched search: 3.4 ms · C4 E0 P0 L0 none16 · inv0 · off0
+- submenu: Expand() 6.1 ms · new Menu under the open menu · appeared 24 ms · settled (30 ms rule) 55 ms · last move 24 ms (0 moves)
+- submenu signals: focus@4(3) state@19(1) · popupstart - ms · item state after Expanded · flags after -
+- submenu items: 1 MenuItem (C0 E0 P0 L0 none1 · inv1 · off1)
+
+### VS Code · editor context
+
+- probe before opening: flags -, above 0 [-]
+- opened (way 1), events from the open key: focus@30(1)
+- probe with the menu open (395 µs): flags -, menu owner is target false, above 0 [-]
+- UIA focus: Some(Menu) (Chrome)
+- menu: focus → Menu ancestor (up 0) MenuItem · framework Chrome · found in 2.6 ms
+- items: 11 · C0 E0 P0 L0 none11 · inv11 · off0 · live reads 2.7 ms
+- prefetched search: 2.0 ms · C0 E0 P0 L0 none11 · inv0 · off0
+- submenu: no visible Collapsed item to expand
+
+written to C:\Users\gramd\source\repos\keyhop\target/step7b-spike\results.md
