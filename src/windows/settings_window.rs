@@ -491,9 +491,9 @@ The window picker's setting lives in config.toml ([colors.window] show_leader)."
     pub const MAX_ELEMENTS: &str = "Hard cap on collected elements per pick (multi-window scopes only).\n\nLower = snappier overlay; higher = more reachable targets. Active-window mode uses platform-specific caps and ignores this.";
     pub const ENABLE_CACHING: &str = "Memoize element trees per window so repeat picks (Esc, retry) skip the slow accessibility walk.\n\nDisable only when debugging stale-results bugs; the TTL already keeps drift bounded.";
     pub const CACHE_TTL: &str = "How long an element tree stays cached, in milliseconds.\n\nLower = fresher results when UI changes between picks; higher = faster repeat picks. 500 ms is a good balance.";
-    pub const ELEMENT_FONT_SIZE: &str = "Badge label height in pixels for element hints.\n\nThe suggested default is calculated from your monitor's DPI scaling. Increase for better readability on high-DPI screens; decrease for a more compact overlay.";
-    pub const FONT_SIZE_AUTO: &str = "Scale the badge size automatically with the monitor's DPI (saved as font_size = 0). The number shows the size used on your primary monitor.\n\nUntick to pick a fixed size.";
-    pub const WINDOW_FONT_SIZE: &str = "Badge label height in pixels for window-picker hints.\n\nThe suggested default is calculated from your monitor's DPI scaling.";
+    pub const ELEMENT_FONT_SIZE: &str = "Badge label height for element hints, in pixels at 100 % display scaling.\n\nEach monitor scales it by its own scaling, so labels look the same size on every monitor (13 becomes about 20 on a 150 % monitor). Increase for readability; decrease for a more compact overlay.";
+    pub const FONT_SIZE_AUTO: &str = "Use the built-in size (saved as font_size = 0). The number shows it at 100 %; each monitor scales it by its own display scaling.\n\nUntick to pick your own size, which is scaled the same way.";
+    pub const WINDOW_FONT_SIZE: &str = "Badge label height for window-picker hints, in pixels at 100 % display scaling.\n\nEach monitor scales it by its own scaling.";
     pub const LAUNCH_STARTUP: &str = "Run jumpkey automatically when you sign in to Windows. Implemented by writing to HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run.";
     pub const SAVE: &str = "Apply changes immediately and close. Hotkeys, alphabet, scope, colors, and cache are all hot-reloaded — no restart needed.";
     pub const CANCEL: &str = "Close without saving. Any pending changes are discarded.";
@@ -906,10 +906,14 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
     add_tip(tooltip, hwnd, window_opacity, tips::WINDOW_OPACITY);
     y += ROW_H;
 
-    let el_fs = if initial.colors.element.font_size > 0 {
+    let element_auto = overlay::font_size_is_auto(
+        initial.colors.element.font_size,
+        overlay::default_element_font_size(),
+    );
+    let el_fs = if !element_auto {
         initial.colors.element.font_size as i32
     } else {
-        overlay::suggested_element_font_size()
+        overlay::default_element_font_size()
     };
     create_label(hwnd, hinstance, "Element badge size:", RIGHT_LABEL_X, y);
     let element_font_size = create_spinner(
@@ -929,7 +933,7 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
         hwnd,
         hinstance,
         "Auto",
-        initial.colors.element.font_size == 0,
+        element_auto,
         ID_ELEMENT_FONT_AUTO,
         RIGHT_FIELD_X + FONT_SPINNER_W + 12,
         y,
@@ -939,10 +943,14 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
     apply_font_auto(hwnd, ID_ELEMENT_FONT_AUTO);
     y += ROW_H;
 
-    let win_fs = if initial.colors.window.font_size > 0 {
+    let window_auto = overlay::font_size_is_auto(
+        initial.colors.window.font_size,
+        overlay::default_window_font_size(),
+    );
+    let win_fs = if !window_auto {
         initial.colors.window.font_size as i32
     } else {
-        overlay::suggested_window_font_size()
+        overlay::default_window_font_size()
     };
     create_label(hwnd, hinstance, "Window badge size:", RIGHT_LABEL_X, y);
     let window_font_size = create_spinner(
@@ -962,7 +970,7 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
         hwnd,
         hinstance,
         "Auto",
-        initial.colors.window.font_size == 0,
+        window_auto,
         ID_WINDOW_FONT_AUTO,
         RIGHT_FIELD_X + FONT_SPINNER_W + 12,
         y,
@@ -2068,18 +2076,18 @@ unsafe fn trackbar_pos(hwnd: HWND) -> u8 {
 }
 
 /// Sync a size spinner with its "Auto" checkbox: auto greys out the
-/// spinner and shows the DPI-suggested size; manual re-enables it.
+/// spinner and shows the built-in size at 100 %; manual re-enables it.
 unsafe fn apply_font_auto(parent: HWND, auto_id: usize) {
     let (edit_id, ud_id, suggested) = match auto_id {
         ID_ELEMENT_FONT_AUTO => (
             ID_ELEMENT_FONT_SIZE,
             ID_ELEMENT_FONT_SIZE_UD,
-            overlay::suggested_element_font_size(),
+            overlay::default_element_font_size(),
         ),
         _ => (
             ID_WINDOW_FONT_SIZE,
             ID_WINDOW_FONT_SIZE_UD,
-            overlay::suggested_window_font_size(),
+            overlay::default_window_font_size(),
         ),
     };
     let item = |id: usize| GetDlgItem(parent, id as i32).unwrap_or(HWND(std::ptr::null_mut()));

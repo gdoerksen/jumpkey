@@ -106,7 +106,7 @@ Milestones).
 | `search_queue_us` | How long the search waited for the worker (it runs one job at a time; a cancelled pick's search still finishes first). Element picker only, when the search finished. |
 | `reply_us` | How long the search's result waited for the main loop. |
 | `researches` | Times this pick searched again because the element picked was stale (gone, or moved with labels from the cache) when its action was about to run; 0 normally, at most 2. Each round adds a `search_job` and a `perform` span, and repeats the milestones from `enum_start` on. |
-| `overlay_px` | Pixels in the overlay this pick drew into, cleared and handed to Windows on every frame (today the whole virtual desktop, #12). |
+| `overlay_px` | Pixels in the overlay windows this pick drew into, cleared and handed to Windows on a full frame: the monitors with labels (one window per monitor since step 7a; before, the whole virtual desktop, #12). |
 | `overlay_activated` | The target window is elevated, so the keyboard hook can't see its keys and this pick's overlay took focus instead. |
 | `hook_install_us` | Time to start the pick's input on the input thread: install the keyboard and mouse hooks and the WinEvents, and read the held keys. |
 | `hotkey_source` | `message`: `WM_HOTKEY` was seen by the main loop and `queue_ms` / the `hotkey` milestone are exact. `dispatch`: the pick started some other way (a pick hotkey pressed in scroll mode), so the `hotkey` milestone is when it was handled. |
@@ -149,11 +149,11 @@ milestones. Attributes:
 | `activate`, `root`, `search`, `dedup` | Inside `walk`: waking Chromium's accessibility, fetching the root element, the tree search, removing nested duplicates. Browser walks fetch the root together with the whole tree inside `search` (span `fetch_tree`); `root` then only appears on the fallback path. | |
 | `register` | Numbering a walk's elements into snapshot slots. | `n` |
 | `sort`, `labels` | Ordering elements by distance, generating labels. | `n` |
-| `overlay_create` | Creating the overlay window and its buffer (first press only). | |
+| `overlay_create` | First use only: the label renderer (`part` = `text`, once per run), or a monitor's overlay window and its buffer (`part` = `window`, the first pick with labels on that monitor, or after it moved or resized). | `part` |
 | `overlay_state` | Laying out and preparing the hints. | `n` |
-| `render` | Drawing the first frame and handing it to Windows. | |
-| `retype` | Redrawing the labels after a key narrowed them (one per key that changed what shows), including the hand-off to Windows. | |
-| `show` | Showing the overlay without taking focus (schema 1–2: `show_focus`, which also took keyboard focus). `activated`: it took focus anyway, for an elevated target. | `activated` |
+| `render` | Drawing the first frame and handing it to Windows, on every monitor with labels. | `monitors` (how many) |
+| `retype` | Redrawing the labels after a key changed what's typed, including the hand-off to Windows. Only monitors whose visible labels changed are redrawn; one left with no match is hidden instead. | `monitors_redrawn` |
+| `show` | Showing the overlay without taking focus (schema 1–2: `show_focus`, which also took keyboard focus). `activated`: it took focus anyway, for an elevated target. `monitors`: how many windows showed. | `activated`, `monitors` |
 | `perform` | Running the chosen action, on the worker thread. `precheck`: the check before acting. `ok`: where its label was. `moved_acted`: moved, but acted on, since its labels came from a search for this pick. `gone`, `moved`: not acted on (`ok` false; the pick searches again, or gives up after 2). `skipped`: not checked. Window picks don't record it. | `action`, `queue_us`, `invoke_path`, `precheck`, `ok` |
 
 Span names and attributes may change as the code changes (bump `schema`
@@ -189,7 +189,7 @@ The telemetry layer keeps number and true/false fields, and string
 fields only from a short whitelist (`kind`, `scope`, `outcome`,
 `cancel_by`, `first_from`, `exit_by`, `modifier`, `cache`, `action`, `precheck`,
 `invoke_path`, `hotkey_source`, `process.executable.name`,
-`milestone`), cut to 64 characters. Any other
+`milestone`, `part`), cut to 64 characters. Any other
 string field (a title, an element name) is dropped and counted in
 `dropped_fields`. Window handles are compared in memory
 (`same_window_as_last_pick`) but never written.

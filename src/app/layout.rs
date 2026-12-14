@@ -201,6 +201,39 @@ pub fn lay_out_on_monitors(
         .collect()
 }
 
+/// What one monitor's labels need when the typed prefix changes from
+/// `old` to `new` (see [`retype`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retype {
+    /// The same labels match: leave the window as it is.
+    Keep,
+    /// A different set matches: draw again.
+    Redraw,
+    /// None match: hide the window instead of drawing an empty frame.
+    Hide,
+}
+
+/// Does `label` show while `typed` is typed?
+pub fn label_matches(typed: &str, label: &str) -> bool {
+    typed.is_empty() || label.starts_with(typed)
+}
+
+/// What a monitor whose labels are `labels` needs when the typed prefix
+/// goes from `old` to `new`.
+pub fn retype<'a>(labels: impl IntoIterator<Item = &'a str>, old: &str, new: &str) -> Retype {
+    let (mut any, mut changed) = (false, false);
+    for label in labels {
+        let now = label_matches(new, label);
+        any |= now;
+        changed |= now != label_matches(old, label);
+    }
+    match (any, changed) {
+        (false, _) => Retype::Hide,
+        (true, true) => Retype::Redraw,
+        (true, false) => Retype::Keep,
+    }
+}
+
 /// Pixel gap between the matchable badge and the optional "extra" pill,
 /// and the vertical gap between stacked badges after collision resolution.
 pub const PILL_GAP: i32 = 4;
@@ -299,7 +332,7 @@ pub struct CalloutGeom {
     pub pad_x: i32,
     /// How far the tail tip reaches *into* the element past its edge,
     /// so the callout visibly overlaps what it labels. Capped per
-    /// element at a third of its size (see [`callout_candidates`]).
+    /// element at a third of its size (see `callout_candidates`).
     pub cut_in: i32,
 }
 
@@ -656,8 +689,8 @@ pub fn lay_out_estimated(
 ///    the overlay's origin so labels land on the right monitor on
 ///    multi-monitor setups whose primary isn't the leftmost).
 /// 2. Avoid collisions between badges. A small set of anchor positions
-///    (style-dependent: [`ELEMENT_POSITION_CANDIDATES`] or
-///    [`WINDOW_POSITION_CANDIDATES`]) is tried for each hint before
+///    (style-dependent: `ELEMENT_POSITION_CANDIDATES` or
+///    `WINDOW_POSITION_CANDIDATES`) is tried for each hint before
 ///    falling back to vertical stacking from the original anchor. This
 ///    keeps two adjacent controls from rendering badges on top of each
 ///    other while still keeping each badge close to its element.
@@ -1889,5 +1922,49 @@ mod stacking_tests {
         }
         // Stacked rows never start beyond the monitor's right edge.
         assert!(alone.iter().all(|h| h.badge_rect.right <= 1000));
+    }
+}
+
+#[cfg(test)]
+mod retype_tests {
+    use super::*;
+
+    const LABELS: [&str; 4] = ["aa", "ab", "ba", "bb"];
+
+    #[test]
+    fn narrowing_the_matches_redraws() {
+        assert_eq!(retype(LABELS, "", "a"), Retype::Redraw);
+        assert_eq!(retype(LABELS, "a", "ab"), Retype::Redraw);
+    }
+
+    #[test]
+    fn a_monitor_left_with_no_match_hides() {
+        assert_eq!(retype(LABELS, "", "c"), Retype::Hide);
+        assert_eq!(retype(LABELS, "a", "ac"), Retype::Hide);
+    }
+
+    #[test]
+    fn the_same_matches_keep_the_frame() {
+        // Only "ba"/"bb" start with "b"; on a monitor whose labels are
+        // all "b…", typing "b" changes nothing there.
+        assert_eq!(retype(["ba", "bb"], "", "b"), Retype::Keep);
+    }
+
+    #[test]
+    fn backspace_widens_and_redraws() {
+        assert_eq!(retype(LABELS, "ab", "a"), Retype::Redraw);
+        assert_eq!(retype(LABELS, "c", ""), Retype::Redraw);
+    }
+
+    #[test]
+    fn style_scales_per_monitor() {
+        let s = LayoutStyle::elements().scaled_for_dpi(1.5);
+        assert_eq!((s.font_height, s.padding_x, s.padding_y), (20, 5, 2));
+        let w = LayoutStyle::windows().scaled_for_dpi(1.5);
+        assert_eq!((w.font_height, w.padding_x, w.padding_y), (45, 18, 9));
+        assert_eq!(
+            LayoutStyle::elements().scaled_for_dpi(1.0),
+            LayoutStyle::elements()
+        );
     }
 }

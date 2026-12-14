@@ -14,6 +14,49 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-13: per-monitor overlays (roadmap step 7a, PR 2 and PR 3)
+
+A: `main` `d418129` (`target/ab/main-d418129.exe`). B: PR 3
+`feat/step7a-per-monitor` `17899af` (`target/ab/step7a-pr3.exe`; PR 2 is
+below it). Release + telemetry, Balanced plan, everyday jumpkey closed.
+Runs: `20261213-181439-step7a-pr3-ab` (`--preset baseline`, A/B blocks
+of 5), `20261213-185916-step7a-pr3-allwin` (dense-list +
+explorer-folder, `all_windows`, 20 presses),
+`20261213-190341-step7a-pr3-4k` (dense-list on the 4K, repeat-press:300,
+20 presses); checks `20261213-175711-check-step7a-pr3` and
+`*-check-step7a-pr2`.
+
+- **PR 2 changes no badge position.** A throwaway dump (bench module,
+  never committed) laid out picks in memory on main and on PR 2:
+  synthetic picks over all three monitors (scattered, dense lists,
+  crowded seams, corners, window picks with title pills) and every real
+  pick from four check runs, in both styles and shapes. 172 212 badges,
+  0 moved, same overlaps, none off its monitor.
+- **hotkey → visible (active window), 30 rows:** B faster in **30 of 30**
+  rows, by 1.9–11.9 ms at p50 (mean of rows 79.1 → 73.0); no row's p95
+  worse by more than max(3 %, 2 ms). Largest gains on repeat presses
+  (cache hits, −15 to −40 %), where the 72 MB clear was a big share.
+- **all_windows:** dense-list 227.7 → 222.7, explorer-folder 201.6 →
+  196.4 (labels on two monitors: `overlay_px` 13 248 000).
+- **On the 4K** (labels scaled ×1.5): repeat-press p50 28.1 → 23.9.
+  Target CPU 47.9 → 67.9 ms per press there is from which presses
+  missed the cache (n = 20, 3 misses each around 160 ms); the 30-row
+  baseline shows target CPU 74.0 → 74.9.
+- **Other:** 0 timeouts. jumpkey CPU per press 31.3 → 25.2 ms. Private
+  bytes 83.0 → 33.1 MB (peak after picks 95 → 43 MB). Longest main-thread
+  stall per press p50 9.0 → 3.4 ms, max 13.0 → 7.3 ms.
+- **The step 7a cost** (telemetry): `overlay_px` 17 992 800 →
+  4 953 600 on the primary, 8 294 400 on the 4K; first-frame `render`
+  p50 8.8 → 2.7 ms; `retype` p50 11.8 → 2.9 ms, p95 14.4 → 4.0 ms (check
+  runs, n = 90 / 86), one monitor redrawn per key.
+- **Live check:** PR 2 21/21 cases 10/10. PR 3 20/21; `pick-click` failed
+  its first two reps because the run's very first pick took 5.8 s to show
+  (a cold start in the label renderer's first setup, right after a game
+  had been running). Two fresh re-runs: first pick 66–68 ms, 3/3 each.
+  Main had the same kind of cold first pick in the A/B (2.0 s in
+  `overlay_create`). The setup is now timed as `overlay_create`
+  (`part = text`, 11.8 ms warm).
+
 ## 2026-12-13: DPI manifest and overlay baseline (roadmap step 7a, PR 1)
 
 A: `main` `3a49e8a` (`target/ab/scroll-keys.exe`). B: `feat/step7a-dpi`

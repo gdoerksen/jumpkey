@@ -393,9 +393,9 @@ mod schema_tests {
             if element {
                 crate::tel_event!("labels_ready");
             }
-            crate::tel_record_current!("overlay_px", 8_330u64 * 2_160);
+            crate::tel_record_current!("overlay_px", 3_440u64 * 1_440);
             {
-                let _s = crate::tel_span!("render").entered();
+                let _s = crate::tel_span!("render", monitors = 1u64).entered();
             }
             crate::tel_event!("first_ulw");
             crate::tel_event!("shown");

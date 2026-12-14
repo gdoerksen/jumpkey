@@ -340,12 +340,10 @@ pub struct BadgeColors {
     /// Optional pen color for the leader line + arrowhead, as a hex
     /// `#RRGGBB`. Empty string → use the preset default.
     pub leader_color: String,
-    /// Badge label height in pixels. `0` means "auto" — the preset
-    /// default (13 for elements, 30 for windows) is scaled by the
-    /// target monitor's DPI at pick time. Any positive value is used
-    /// as-is with no additional DPI scaling, giving the user full
-    /// control. The Settings UI pre-fills the DPI-suggested value so
-    /// users on high-DPI screens see a sensible starting point.
+    /// Badge label height in pixels at 100 % display scaling. Each
+    /// monitor scales it by its own scaling, so labels keep the same
+    /// apparent size everywhere. `0` means the preset (13 for elements,
+    /// 30 for windows).
     pub font_size: u8,
     /// Badge shape: `"rect"` (corner badge) or `"callout"` (rounded
     /// label below the element with a tail pointing at it). Empty string
