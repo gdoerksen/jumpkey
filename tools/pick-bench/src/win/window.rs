@@ -75,6 +75,23 @@ pub fn visible_windows_of_pid(pid: u32) -> usize {
     state.1
 }
 
+/// The visible top-level windows of process `pid`, topmost first.
+pub fn visible_windows_list(pid: u32) -> Vec<isize> {
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let (pid, out) = &mut *(lp.0 as *mut (u32, Vec<isize>));
+        if IsWindowVisible(h).as_bool() && window_pid(h) == *pid {
+            out.push(raw(h));
+        }
+        BOOL(1)
+    }
+    let mut state = (pid, Vec::new());
+    // SAFETY: the callback only runs during this call.
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut state as *mut _ as isize));
+    }
+    state.1
+}
+
 /// Visible, unowned, non-tool top-level windows: the ones a user would
 /// call "an app window".
 pub fn app_windows() -> Vec<isize> {

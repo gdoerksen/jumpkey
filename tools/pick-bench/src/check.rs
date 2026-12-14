@@ -61,6 +61,9 @@ pub const CASES: &[&str] = &[
     "switch-to-window-pick",
     "lone-alt",
     "menu-win32",
+    "menu-labels-win32",
+    "menu-in-window",
+    "menu-popup-chromium",
     "scroll-basic",
     "scroll-to-pick",
     "scroll-to-window-pick",
@@ -342,6 +345,9 @@ fn run_case(rig: &mut Rig, case: &str, rep: usize) -> CaseResult {
         "scroll-to-window-pick" => scroll_to_window_pick(rig),
         "lone-alt" => lone_alt(rig),
         "menu-win32" => menu_win32(rig),
+        "menu-labels-win32" => menu_labels_win32(rig, rep),
+        "menu-in-window" => menu_in_window(rig, rep),
+        "menu-popup-chromium" => menu_popup_chromium(rig),
         "scroll-basic" => scroll_basic(rig, rep),
         "scroll-to-pick" => scroll_to_pick(rig),
         "precheck-moved" => precheck_moved(rig),
@@ -1120,6 +1126,173 @@ fn menu_win32(rig: &mut Rig) -> CaseResult {
         }
         (true, true, false) => fail!("Esc closed the menu as well as the labels"),
     }
+}
+
+/// `rect` lies inside `outer` (both `[x, y, w, h]`), give or take the
+/// rounding slack.
+fn inside(rect: [i32; 4], outer: [i32; 4]) -> bool {
+    rect[0] >= outer[0] - RECT_SLACK
+        && rect[1] >= outer[1] - RECT_SLACK
+        && rect[0] + rect[2] <= outer[0] + outer[2] + RECT_SLACK
+        && rect[1] + rect[3] <= outer[1] + outer[3] + RECT_SLACK
+}
+
+/// With a Win32 popup menu open, only its four items get labels, and
+/// typing one picks that item (roadmap step 7b).
+fn menu_labels_win32(rig: &mut Rig, rep: usize) -> CaseResult {
+    let h = checkwin(rig)?;
+    window::focus(h)?;
+    pump_sleep(CACHE_EXPIRY);
+    let cw = rig.checkwin.as_ref().unwrap();
+    cw.reset_command();
+    cw.open_popup();
+    if !pump_until(Duration::from_secs(2), || {
+        rig.checkwin.as_ref().unwrap().popup_open()
+    }) {
+        bail!("the check window's popup menu didn't open");
+    }
+    pump_sleep(Duration::from_millis(200));
+    let Some(popup) = rig.checkwin.as_ref().unwrap().popup_rect() else {
+        bail!("can't read the popup menu's rectangle");
+    };
+    let Some(overlay) = press_and_show(rig, &rig.element.clone())? else {
+        fail!("no overlay while the menu was open");
+    };
+    let Some(mut labels) = rig.labels.next(Duration::from_secs(1)) else {
+        fail!("no labels line (telemetry build with JUMPKEY_BENCH_LABELS?)");
+    };
+    if let Some((l, r)) = labels.iter().find(|(_, r)| !inside(*r, popup)) {
+        fail!("label {l} at {r:?} is outside the menu at {popup:?}");
+    }
+    if labels.len() != 4 {
+        fail!("{} labels; want the menu's 4", labels.len());
+    }
+    labels.sort_by_key(|(_, r)| r[1]);
+    let i = rep % 4;
+    input::type_text(&labels[i].0)?;
+    if !wait_hidden(rig, overlay, HIDE_TIMEOUT) {
+        fail!("overlay still showing after the label");
+    }
+    pump_until(HIDE_TIMEOUT, || {
+        rig.checkwin.as_ref().unwrap().last_command().is_some()
+    });
+    match rig.checkwin.as_ref().unwrap().last_command() {
+        Some(c) if c == i => Ok(Ok(format!("item {i}"))),
+        Some(c) => fail!("picked item {c}, want {i}"),
+        None => fail!("no menu item was picked"),
+    }
+}
+
+/// A menu drawn inside the window (the fixture's role=menu, as VS Code
+/// draws its menus): only its four items get labels, and a label clicks
+/// its item.
+fn menu_in_window(rig: &mut Rig, rep: usize) -> CaseResult {
+    let s0 = ready_page(rig)?;
+    let hwnd = rig.target.hwnd;
+    tap_char('o')?;
+    if !pump_until(Duration::from_secs(2), || {
+        page_state(hwnd).get("menu").map(String::as_str) == Some("open")
+    }) {
+        bail!("the fixture's menu didn't open");
+    }
+    pump_sleep(Duration::from_millis(150));
+    let mut items = Vec::new();
+    for k in 1..=4 {
+        items.push(
+            rig.uia
+                .rect_of_id(hwnd, &format!("mi-{k}"))
+                .with_context(|| format!("UI Automation can't find #mi-{k}"))?,
+        );
+    }
+    let Some(overlay) = press_and_show(rig, &rig.element.clone())? else {
+        fail!("no overlay while the menu was open");
+    };
+    let Some(labels) = rig.labels.next(Duration::from_secs(1)) else {
+        fail!("no labels line (telemetry build with JUMPKEY_BENCH_LABELS?)");
+    };
+    if labels.len() != 4 {
+        fail!("{} labels; want only the menu's 4", labels.len());
+    }
+    let k = rep % 4;
+    let Some(label) = label_for(&labels, items[k]) else {
+        fail!("no label on #mi-{}", k + 1);
+    };
+    input::type_text(&label)?;
+    if !wait_hidden(rig, overlay, HIDE_TIMEOUT) {
+        fail!("overlay still showing after the label");
+    }
+    let Some(s1) = wait_action(hwnd, num(&s0, "n"), HIDE_TIMEOUT) else {
+        fail!("no action reached the page");
+    };
+    let want = format!("click:mi-{}", k + 1);
+    if s1.get("last") != Some(&want) {
+        fail!("wrong action: {:?}, want {want}", s1.get("last"));
+    }
+    if num(&s1, "keys") != num(&s0, "keys") {
+        fail!("key(s) leaked into the page");
+    }
+    if s1.get("menu").map(String::as_str) != Some("closed") {
+        fail!("the menu is still open after picking an item");
+    }
+    Ok(Ok(String::new()))
+}
+
+/// Vivaldi's own context menu (a Chromium popup window): every label is
+/// on it, Esc closes the labels and leaves it open (owner decision), and
+/// a second Esc closes it.
+fn menu_popup_chromium(rig: &mut Rig) -> CaseResult {
+    ready_page(rig)?;
+    let hwnd = rig.target.hwnd;
+    let pid = window::window_pid(window::hwnd(hwnd));
+    let before: std::collections::HashSet<isize> =
+        window::visible_windows_list(pid).into_iter().collect();
+    // Shift+F10: the context menu of the focused input.
+    input::key(0x10, false)?;
+    input::tap(0x79)?;
+    input::key(0x10, true)?;
+    let mut popup = None;
+    pump_until(Duration::from_secs(2), || {
+        popup = window::visible_windows_list(pid)
+            .into_iter()
+            .find(|w| *w != hwnd && !before.contains(w));
+        popup.is_some()
+    });
+    let Some(popup) = popup else {
+        bail!("Vivaldi's context menu didn't open");
+    };
+    pump_sleep(Duration::from_millis(300));
+    let Some(rect) = window::rect(popup) else {
+        bail!("can't read the context menu's rectangle");
+    };
+    let Some(overlay) = press_and_show(rig, &rig.element.clone())? else {
+        fail!("no overlay while the menu was open");
+    };
+    let Some(labels) = rig.labels.next(Duration::from_secs(1)) else {
+        fail!("no labels line (telemetry build with JUMPKEY_BENCH_LABELS?)");
+    };
+    if labels.is_empty() {
+        fail!("no labels");
+    }
+    if let Some((l, r)) = labels.iter().find(|(_, r)| !inside(*r, rect)) {
+        fail!("label {l} at {r:?} is outside the menu at {rect:?}");
+    }
+    let n = labels.len();
+    input::tap_escape()?;
+    if !wait_hidden(rig, overlay, HIDE_TIMEOUT) {
+        fail!("Esc didn't close the labels");
+    }
+    pump_sleep(Duration::from_millis(250));
+    if !window::is_window(popup) || window::rect(popup).is_none() {
+        fail!("Esc closed the menu as well as the labels");
+    }
+    input::tap_escape()?;
+    let closed = pump_until(Duration::from_secs(1), || {
+        !window::visible_windows_list(pid).contains(&popup)
+    });
+    if !closed {
+        fail!("the menu didn't close on the second Esc");
+    }
+    Ok(Ok(format!("{n} labels")))
 }
 
 // ---- labels file -------------------------------------------------------

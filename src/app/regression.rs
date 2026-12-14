@@ -171,6 +171,7 @@ fn req(window: u64) -> SearchRequest {
             ..PickContext::default()
         },
         fresh: false,
+        menus: false,
     }
 }
 

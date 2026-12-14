@@ -30,6 +30,9 @@ use super::window::{hwnd, raw, window_pid};
 /// Posted to the window: open the popup menu (modal until it closes).
 const WM_OPEN_POPUP: u32 = WM_APP + 1;
 
+/// The last popup-menu command chosen (100 + item index), or 0.
+static LAST_COMMAND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub struct CheckWindow {
     hwnd: isize,
     thread_id: u32,
@@ -65,6 +68,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 None,
             );
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(popup);
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_COMMAND => {
+            let id = w.0 & 0xFFFF;
+            if (100..104).contains(&id) {
+                LAST_COMMAND.store(id, std::sync::atomic::Ordering::SeqCst);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -182,21 +192,43 @@ impl CheckWindow {
         }
     }
 
+    /// The popup-menu item chosen since the last [`Self::reset_command`]
+    /// (0-based), if any.
+    pub fn last_command(&self) -> Option<usize> {
+        match LAST_COMMAND.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => None,
+            id => Some(id - 100),
+        }
+    }
+
+    pub fn reset_command(&self) {
+        LAST_COMMAND.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Where the open popup menu is (`[x, y, w, h]`), if one is.
+    pub fn popup_rect(&self) -> Option<[i32; 4]> {
+        self.popup_window().and_then(super::window::rect)
+    }
+
     /// Whether a popup menu (`#32768`) of this process is visible.
     pub fn popup_open(&self) -> bool {
+        self.popup_window().is_some()
+    }
+
+    fn popup_window(&self) -> Option<isize> {
         unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-            let found = &mut *(lp.0 as *mut bool);
+            let found = &mut *(lp.0 as *mut Option<isize>);
             if IsWindowVisible(h).as_bool() && window_pid(h) == std::process::id() {
                 let mut buf = [0u16; 16];
                 let n = GetClassNameW(h, &mut buf) as usize;
                 if String::from_utf16_lossy(&buf[..n]) == "#32768" {
-                    *found = true;
+                    *found = Some(super::window::raw(h));
                     return BOOL(0);
                 }
             }
             BOOL(1)
         }
-        let mut found = false;
+        let mut found: Option<isize> = None;
         // SAFETY: the callback only runs during this call.
         unsafe {
             let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut _ as isize));

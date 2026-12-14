@@ -100,6 +100,7 @@ impl PickTrace {
             keystrokes = Empty,
             backspaces = Empty,
             from_cache = Empty,
+            menu_source = Empty,
             search_queue_us = Empty,
             reply_us = Empty,
             hook_install_us = Empty,
@@ -165,6 +166,9 @@ impl PickTrace {
         }
         s.record("count", summary.count as u64);
         s.record("from_cache", summary.from_cache);
+        if let Some(m) = summary.menu {
+            s.record("menu_source", m.as_str());
+        }
         s.record("keystrokes", summary.keys);
         s.record("backspaces", summary.backspaces);
         s.record("researches", summary.researches);
@@ -315,6 +319,7 @@ mod tests {
             end,
             count: 12,
             from_cache: true,
+            menu: Some(crate::app::MenuKind::InWindow),
             keys,
             backspaces: 1,
             modifier: Some(PickModifier::None),
@@ -342,6 +347,7 @@ mod tests {
         assert_eq!(a["keystrokes"], 2);
         assert_eq!(a["backspaces"], 1);
         assert_eq!(a["from_cache"], true);
+        assert_eq!(a["menu_source"], "in_window");
         assert_eq!(a["researches"], 1);
         assert_eq!(a["modifier"], "none");
         assert_eq!(a["hotkey_source"], "message");

@@ -429,6 +429,7 @@ mod schema_tests {
             end,
             count: 3,
             from_cache: false,
+            menu: None,
             keys: 1,
             backspaces: 0,
             modifier: element.then_some(PickModifier::None),

@@ -15,10 +15,14 @@
     esc     Esc presses that reached the page
     scroll  scroll events seen
     pos     where the "mover" button is (A or B)
+    menu    whether the in-page menu is open (open or closed)
   The harness moves the mover with two keys, which don't count in
   `keys` and type nothing: `m` moves it now, `n` moves it 400 ms later
   (so it can move while jumpkey's labels show and the keyboard hook
   takes every key).
+  `o` opens the in-page menu (role=menu, drawn over the buttons, focus
+  on its first item), as an app like VS Code draws its menus inside its
+  window; picking an item or Esc closes it. `o` doesn't count in `keys`.
 -->
 <style>
   body { font: 16px system-ui, sans-serif; margin: 20px; }
@@ -31,11 +35,22 @@
   #scroller { height: 160px; width: 300px; overflow: auto; border: 1px solid #888; }
   #stage { position: relative; height: 60px; width: 600px; }
   #mover { position: absolute; top: 10px; height: 40px; width: 120px; }
+  #menu { position: absolute; left: 420px; top: 70px; z-index: 5; display: none;
+          flex-direction: column; gap: 2px; padding: 4px; background: #fff;
+          border: 1px solid #888; box-shadow: 0 4px 12px #0003; }
+  #menu.open { display: flex; }
+  #menu button { width: 200px; height: 32px; text-align: left; }
 </style>
 </head>
 <body>
 <input id="keys" autofocus placeholder="keys typed here count as leaks">
 <div class="grid" id="grid"></div>
+<div id="menu" role="menu" aria-label="fixture menu">
+  <button role="menuitem" id="mi-1">Menu one</button>
+  <button role="menuitem" id="mi-2">Menu two</button>
+  <button role="menuitem" id="mi-3">Menu three</button>
+  <button role="menuitem" id="mi-4">Menu four</button>
+</div>
 <div id="pad" role="region" aria-label="pad">empty area</div>
 <div class="row">
   <select id="sel"><option>one</option><option>two</option><option>three</option></select>
@@ -43,10 +58,10 @@
   <div id="stage"><button id="mover">mover</button></div>
 </div>
 <script>
-  const st = { last: 'none', n: 0, keys: 0, esc: 0, scroll: 0, pos: 'A' };
+  const st = { last: 'none', n: 0, keys: 0, esc: 0, scroll: 0, pos: 'A', menu: 'closed' };
   function show() {
     document.title = `chk|last=${st.last}|n=${st.n}|keys=${st.keys}|esc=${st.esc}` +
-      `|scroll=${st.scroll}|pos=${st.pos}`;
+      `|scroll=${st.scroll}|pos=${st.pos}|menu=${st.menu}`;
   }
   function rec(kind, id) { st.last = kind + ':' + id; st.n++; show(); }
   function wire(el, id) {
@@ -72,6 +87,12 @@
       if (e.key === 'm') flip(); else setTimeout(flip, 400);
       return;
     }
+    if (e.key === 'o') {
+      e.preventDefault();
+      openMenu();
+      return;
+    }
+    if (e.key === 'Escape') closeMenu();
     if (e.key === 'Escape') st.esc++; else st.keys++;
     show();
   }, true);
@@ -83,6 +104,25 @@
   const mover = document.getElementById('mover');
   function place() { mover.style.left = st.pos === 'A' ? '0px' : '360px'; }
   function flip() { st.pos = st.pos === 'A' ? 'B' : 'A'; place(); show(); }
+  // The in-page menu (`o`), for menu labels drawn inside the window.
+  const menu = document.getElementById('menu');
+  function openMenu() {
+    menu.classList.add('open');
+    st.menu = 'open';
+    show();
+    document.getElementById('mi-1').focus();
+  }
+  function closeMenu() {
+    if (st.menu !== 'open') return;
+    menu.classList.remove('open');
+    st.menu = 'closed';
+    show();
+    document.getElementById('keys').focus();
+  }
+  for (const item of menu.querySelectorAll('[role=menuitem]')) {
+    // Close first, so the title never shows the click with the menu open.
+    item.addEventListener('click', () => { closeMenu(); rec('click', item.id); });
+  }
   place();
   show();
 </script>

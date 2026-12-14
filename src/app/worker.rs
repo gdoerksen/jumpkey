@@ -168,9 +168,11 @@ pub fn serve<S: ElementSource>(
                     queue_us = micros(started.saturating_duration_since(queued_at))
                 )
                 .entered();
-                let result = catch_unwind(AssertUnwindSafe(|| source.search(&search)))
-                    .unwrap_or_else(|panic| Err(anyhow::anyhow!(panicked("search", &panic))))
-                    .map_err(|e| format!("{e:#}"));
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    super::menu::search_for_pick(source, &search, super::menu::MENU_RETRY)
+                }))
+                .unwrap_or_else(|panic| Err(anyhow::anyhow!(panicked("search", &panic))))
+                .map_err(|e| format!("{e:#}"));
                 crate::tel_event!("elements_ready");
                 drop(span);
                 drop(trace);
@@ -289,6 +291,7 @@ mod tests {
                 scope,
                 ctx: PickContext::default(),
                 fresh: false,
+                menus: false,
             },
             researches: 0,
         }

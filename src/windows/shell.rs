@@ -175,6 +175,8 @@ pub struct Runtime {
     scope_mode: ScopeMode,
     /// Which point the shortest element labels radiate out from.
     hint_order: HintOrder,
+    /// Label only an open menu (`[experimental] label_only_menu`).
+    label_only_menu: bool,
 }
 
 impl Runtime {
@@ -188,6 +190,7 @@ impl Runtime {
             window_style: HintStyle::windows_from_config(&config.colors.window),
             scope_mode: config.scope.mode,
             hint_order: config.hints.order,
+            label_only_menu: config.experimental.label_only_menu,
         }
     }
 
@@ -503,6 +506,7 @@ impl Shell {
             scope: self.runtime.scope_mode,
             ctx: PickContext::default(),
             fresh: false,
+            menus: self.runtime.label_only_menu,
         };
         if driver.machine().live_kind() == Some(kind) {
             // Closes the pick that's showing: no trace, no context.

@@ -45,7 +45,7 @@ use crate::scroll::{ExitReason, PickKind};
 use super::hints::{Hint, PickModifier};
 use super::pick::{PickKey, PickSession, PickStep};
 use super::snapshot::{Chosen, Snapshot};
-use super::source::{Outcome, PreCheck, SearchRequest};
+use super::source::{MenuKind, Outcome, PreCheck, SearchRequest};
 
 /// How many times a pick searches again after its element went stale
 /// before it gives up (owner, 2026-11-22).
@@ -281,6 +281,9 @@ pub struct PickSummary {
     pub count: usize,
     /// Whether the search was served from the cache.
     pub from_cache: bool,
+    /// Where the open menu whose items were labelled was found, if the
+    /// labels were on a menu (telemetry `menu_source`).
+    pub menu: Option<MenuKind>,
     /// Characters typed into the labels.
     pub keys: u32,
     /// Backspaces pressed.
@@ -303,6 +306,7 @@ impl PickSummary {
             end,
             count: 0,
             from_cache: false,
+            menu: None,
             keys: 0,
             backspaces: 0,
             modifier: None,
@@ -345,6 +349,7 @@ impl<H> Picking<H> {
         PickSummary {
             count: self.snapshot.len(),
             from_cache: self.snapshot.from_cache(),
+            menu: self.snapshot.menu(),
             keys: self.keys,
             backspaces: self.backspaces,
             ..PickSummary::new(&self.req, end)
@@ -358,6 +363,7 @@ struct Running {
     req: Request,
     count: usize,
     from_cache: bool,
+    menu: Option<MenuKind>,
     keys: u32,
     backspaces: u32,
     modifier: Option<PickModifier>,
@@ -368,6 +374,7 @@ impl Running {
         PickSummary {
             count: self.count,
             from_cache: self.from_cache,
+            menu: self.menu,
             keys: self.keys,
             backspaces: self.backspaces,
             modifier: self.modifier,
@@ -623,6 +630,7 @@ impl<H> Machine<H> {
             req: p.req,
             count: p.snapshot.len(),
             from_cache: p.snapshot.from_cache(),
+            menu: p.snapshot.menu(),
             keys: p.keys,
             backspaces: p.backspaces,
             modifier,
@@ -675,6 +683,7 @@ impl<H> Machine<H> {
         if snapshot.is_empty() {
             out.push(Effect::EndPick(PickSummary {
                 from_cache: snapshot.from_cache(),
+                menu: snapshot.menu(),
                 ..base(PickEnd::Empty)
             }));
             return;
@@ -685,6 +694,7 @@ impl<H> Machine<H> {
             out.push(Effect::EndPick(PickSummary {
                 count: snapshot.len(),
                 from_cache: snapshot.from_cache(),
+                menu: snapshot.menu(),
                 ..base(PickEnd::Failed(error))
             }));
             return;
@@ -810,6 +820,7 @@ pub(crate) mod tests {
                 scope: ScopeMode::ActiveWindow,
                 ctx: PickContext::default(),
                 fresh: false,
+                menus: false,
             },
         }
     }
@@ -1442,6 +1453,31 @@ pub(crate) mod tests {
         r.input(ESC);
         let s = r.summary();
         assert_eq!((s.count, s.from_cache), (3, true));
+        assert_eq!(s.menu, None);
+    }
+
+    #[test]
+    fn a_pick_on_a_menu_records_where_the_menu_was_found() {
+        let mut r = Rig::new();
+        r.pick(PickKind::Element);
+        r.send(Event::SearchDone {
+            req: ReqId(1),
+            result: Ok(snapshot(&["cut", "copy"]).in_menu(MenuKind::InWindow)),
+        });
+        // Sorted right to left: "copy" gets `a`.
+        assert_eq!(r.input(key('a')), ["hide#1", "perform#1 copy Invoke"]);
+        r.done(1);
+        let s = r.summary();
+        assert_eq!((s.count, s.menu), (2, Some(MenuKind::InWindow)));
+
+        // Cancelled on the labels: still recorded.
+        r.pick(PickKind::Element);
+        r.send(Event::SearchDone {
+            req: ReqId(2),
+            result: Ok(snapshot(&["new"]).in_menu(MenuKind::Popup)),
+        });
+        r.input(ESC);
+        assert_eq!(r.summary().menu, Some(MenuKind::Popup));
     }
 
     #[test]
@@ -1480,6 +1516,7 @@ pub(crate) mod tests {
                     scope: ScopeMode::ActiveWindow,
                     ctx: PickContext::default(),
                     fresh: false,
+                    menus: false,
                 },
                 researches: 0,
             },

@@ -48,6 +48,16 @@ The app you're using keeps keyboard focus while the hints show, so its open menu
 
 Clicking, turning the mouse wheel or switching windows closes the hints (the click still reaches the app). Shortcuts with `Alt` or `Win` (`Alt + Tab`, `Win + D`) still work and close the hints too.
 
+### Picking from an open menu
+
+When the app has a menu open (a context menu, a menu from its menu bar, or a submenu), the element hotkey labels **only that menu's items**, whatever the scope. Type a label to pick the item. Esc closes the labels and leaves the menu open, so you can carry on with the arrow keys or the mouse. Disabled items get no label.
+
+This works for classic Windows menus, browser and Electron menus (Vivaldi, Chrome, Edge), and the newer menus of Windows Terminal and File Explorer. It also works for menus drawn inside the app's window, like VS Code's, as long as the keyboard focus is in the menu.
+
+Picking an item that has a submenu opens the submenu; press the hotkey again to label it. The window picker ignores open menus.
+
+This is an experiment: to turn it off, set `label_only_menu = false` under `[experimental]` in `config.toml` (see [Configuring jumpkey](CONFIGURATION.md)).
+
 ## Scroll mode
 
 `Ctrl + Alt + J` turns scroll mode on; press it again (or `Esc`) to turn it off. The window you were using keeps focus, so open menus stay open. A blue outline marks the area that scrolls, and other scrollable areas get small number badges.
