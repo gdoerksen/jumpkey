@@ -149,7 +149,7 @@ milestones. Attributes:
 | `activate`, `root`, `search`, `dedup` | Inside `walk`: waking Chromium's accessibility, fetching the root element, the tree search, removing nested duplicates. Browser walks fetch the root together with the whole tree inside `search` (span `fetch_tree`); `root` then only appears on the fallback path. | |
 | `register` | Numbering a walk's elements into snapshot slots. | `n` |
 | `sort`, `labels` | Ordering elements by distance, generating labels. | `n` |
-| `overlay_create` | Creating the overlay window and its buffer (first press only). | |
+| `overlay_create` | First use only: the label renderer (`part` = `text`, once per run), or a monitor's overlay window and its buffer (`part` = `window`, the first pick with labels on that monitor, or after it moved or resized). | `part` |
 | `overlay_state` | Laying out and preparing the hints. | `n` |
 | `render` | Drawing the first frame and handing it to Windows, on every monitor with labels. | `monitors` (how many) |
 | `retype` | Redrawing the labels after a key changed what's typed, including the hand-off to Windows. Only monitors whose visible labels changed are redrawn; one left with no match is hidden instead. | `monitors_redrawn` |
@@ -189,7 +189,7 @@ The telemetry layer keeps number and true/false fields, and string
 fields only from a short whitelist (`kind`, `scope`, `outcome`,
 `cancel_by`, `first_from`, `exit_by`, `modifier`, `cache`, `action`, `precheck`,
 `invoke_path`, `hotkey_source`, `process.executable.name`,
-`milestone`), cut to 64 characters. Any other
+`milestone`, `part`), cut to 64 characters. Any other
 string field (a title, an element name) is dropped and counted in
 `dropped_fields`. Window handles are compared in memory
 (`same_window_as_last_pick`) but never written.

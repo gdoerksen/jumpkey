@@ -884,7 +884,11 @@ impl PickOverlay {
         // A monitor that went away keeps no window.
         self.surfaces
             .retain(|id, _| monitors.iter().any(|m| m.id == *id));
-        let text = self.text.get_or_insert_with(LabelText::new);
+        let text = self.text.get_or_insert_with(|| {
+            // The label renderer (DirectWrite) is set up on the first pick.
+            let _s = crate::tel_span!("overlay_create", part = "text").entered();
+            LabelText::new()
+        });
         {
             let _s = crate::tel_span!("overlay_state", n = hints.len() as u64).entered();
             for (id, indices) in assign(&hints, &monitors) {
@@ -897,7 +901,7 @@ impl PickOverlay {
                     self.surfaces.remove(&id);
                 }
                 if let std::collections::hash_map::Entry::Vacant(slot) = self.surfaces.entry(id) {
-                    let _s = crate::tel_span!("overlay_create").entered();
+                    let _s = crate::tel_span!("overlay_create", part = "window").entered();
                     slot.insert(unsafe { MonitorSurface::new(monitor.bounds)? });
                 }
                 let group: Vec<Hint> = indices.iter().map(|&i| hints[i].clone()).collect();

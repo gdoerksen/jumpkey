@@ -59,6 +59,7 @@ const STRING_FIELDS: &[&str] = &[
     "hotkey_source",
     "process.executable.name",
     "milestone",
+    "part",
 ];
 
 /// Whitelisted strings are cut to this many characters.
