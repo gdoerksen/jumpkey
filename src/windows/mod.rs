@@ -66,14 +66,17 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_SYSTEM_AWARE, DPI_AWARENESS_UNAWARE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT,
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetCursorPos, GetWindowThreadProcessId, SendMessageTimeoutW,
-    SetCursorPos, SMTO_ABORTIFHUNG, WM_GETOBJECT,
+    EnumChildWindows, GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId,
+    SendMessageTimeoutW, SMTO_ABORTIFHUNG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_GETOBJECT,
 };
 
+use crate::app::click::{self, ClickButton, PointerStep};
 use crate::app::source::{move_tolerance, still_there};
 use crate::app::{
     number_slots, ActionPath, Chosen, ElementSource, Outcome, PickContext, PreCheck, SearchRequest,
@@ -1174,7 +1177,7 @@ fn perform_on(
         // cursor motion, useful for testing or for apps that only
         // respond to genuine input.
         Action::Click => {
-            el.click().context("element.click() failed")?;
+            click_at(el, known, ClickButton::Left, 1).context("synthesizing click failed")?;
             ActionPath::Pointer
         }
         // RightClick and DoubleClick can't go through UIA — context
@@ -1182,12 +1185,12 @@ fn perform_on(
         // UIA patterns — so we synthesize real input. See `click_at`
         // for the SendInput details.
         Action::RightClick => {
-            click_at(el, known, MouseButton::Right, 1)
+            click_at(el, known, ClickButton::Right, 1)
                 .context("synthesizing right-click failed")?;
             ActionPath::Pointer
         }
         Action::DoubleClick => {
-            click_at(el, known, MouseButton::Left, 2)
+            click_at(el, known, ClickButton::Left, 2)
                 .context("synthesizing double-click failed")?;
             ActionPath::Pointer
         }
@@ -1579,96 +1582,73 @@ fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-/// Which physical mouse button [`click_at`] should synthesize. Kept
-/// here rather than in [`crate::Action`] because mapping is internal
-/// to the Windows backend — other backends might express the same
-/// intent differently.
-#[derive(Debug, Clone, Copy)]
-enum MouseButton {
-    Left,
-    Right,
-}
-
-impl MouseButton {
-    /// `(down_flag, up_flag)` for a single press of this button. We
-    /// build `MOUSEINPUT` records explicitly rather than going through
-    /// a higher-level helper because we need the down/up events to land
-    /// in a single `SendInput` batch (see [`click_at`] for why).
-    fn flags(
-        self,
-    ) -> (
-        windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
-        windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
-    ) {
-        match self {
-            MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        }
-    }
-}
-
-/// Synthesize `count` clicks of `button` at the centre of `el`.
+/// Synthesize `count` clicks of `button` at the centre of `el`, through
+/// the core's click plan ([`crate::app::click`], issues #46 and #51):
+/// jump there (never glide), click, and, except after a right-click,
+/// jump back to where the pointer was.
 ///
-/// Used by [`Action::RightClick`] (count=1, Right) and
-/// [`Action::DoubleClick`] (count=2, Left). The two cases share a path
-/// because both need the same three things: locate the element, warp
-/// the cursor, and dispatch one or more down/up pairs through
-/// `SendInput`.
+/// Used by right-click (count 1, Right), double-click (count 2, Left)
+/// and every left click jumpkey makes with the mouse, the invoke
+/// fallback included. All steps go out in one `SendInput` batch: the
+/// clicks of a double-click land together inside the double-click time,
+/// and the move back can't overtake the clicks (a `SetCursorPos` after
+/// `SendInput` could, since the system handles injected input later).
 ///
-/// Why `SendInput` and not the `uiautomation::UIElement::click()`
-/// helper? `click()` only ever synthesizes a left-click and can't
-/// guarantee double-click timing. We need a right-button variant and
-/// we need both clicks of a double-click to land in the same input
-/// batch so the OS treats them as one gesture (i.e. inside the
-/// system's `GetDoubleClickTime` window with no scheduler jitter).
-///
-/// The cursor warp via `SetCursorPos` matters because most context
-/// menus and double-click handlers are dispatched based on the cursor
-/// position at the moment the button event fires, not on the HWND
-/// under the keyboard focus.
+/// Positions are physical pixels: jumpkey is PerMonitorV2 DPI aware
+/// (`Self::with_shared_cache`), like the element bounds UIA reports.
 fn click_at(
     el: &UIElement,
     known: Option<Bounds>,
-    button: MouseButton,
+    button: ClickButton,
     count: u8,
 ) -> anyhow::Result<()> {
     let bounds = match known {
         Some(b) => b,
         None => live_bounds(el).context("reading element bounds for synthesized click")?,
     };
-    // Element centre in physical pixels. `SetCursorPos` takes physical
-    // pixels too thanks to PerMonitorV2 DPI awareness (set in
-    // `Self::with_shared_cache`), so the two coordinate systems already
-    // line up.
-    let cx = bounds.x + bounds.width / 2;
-    let cy = bounds.y + bounds.height / 2;
+    let mut pt = POINT::default();
+    let pointer = unsafe { GetCursorPos(&mut pt) }.ok().map(|_| (pt.x, pt.y));
+    let desktop = unsafe {
+        Bounds {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    };
+    let steps = click::plan(bounds, button, count, pointer, desktop);
 
-    unsafe {
-        SetCursorPos(cx, cy).context("SetCursorPos failed")?;
-    }
-
-    let (down, up) = button.flags();
-    // Pre-size for the worst case (double-click = two down/up pairs).
-    // Single click only consumes the first two entries; the rest stay
-    // initialized but never get passed to `SendInput`.
-    let mut inputs: Vec<INPUT> = Vec::with_capacity((count as usize) * 2);
-    for _ in 0..count {
-        for &flag in &[down, up] {
-            inputs.push(INPUT {
+    let inputs: Vec<INPUT> = steps
+        .iter()
+        .map(|step| {
+            let (dx, dy, flags) = match *step {
+                PointerStep::MoveTo { x, y } => (
+                    x,
+                    y,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ),
+                PointerStep::Down(ClickButton::Left) => (0, 0, MOUSEEVENTF_LEFTDOWN),
+                PointerStep::Up(ClickButton::Left) => (0, 0, MOUSEEVENTF_LEFTUP),
+                PointerStep::Down(ClickButton::Right) => (0, 0, MOUSEEVENTF_RIGHTDOWN),
+                PointerStep::Up(ClickButton::Right) => (0, 0, MOUSEEVENTF_RIGHTUP),
+            };
+            INPUT {
                 r#type: INPUT_MOUSE,
                 Anonymous: INPUT_0 {
                     mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
+                        dx,
+                        dy,
                         mouseData: 0,
-                        dwFlags: flag,
+                        dwFlags: flags,
                         time: 0,
+                        // jumpkey's own input: the pick's mouse hook
+                        // must not take these clicks as a cancel.
                         dwExtraInfo: JUMPKEY_INPUT_TAG,
                     },
                 },
-            });
-        }
-    }
+            }
+        })
+        .collect();
 
     let cb = std::mem::size_of::<INPUT>() as i32;
     let sent = unsafe { SendInput(&inputs, cb) };
@@ -1679,7 +1659,15 @@ fn click_at(
         );
     }
 
-    tracing::debug!(?button, count, cx, cy, "synthesized click via SendInput");
+    let (cx, cy) = bounds.center();
+    tracing::debug!(
+        ?button,
+        count,
+        cx,
+        cy,
+        restored = pointer.is_some() && click::restores_pointer(button),
+        "synthesized click via SendInput"
+    );
     Ok(())
 }
 
@@ -1729,9 +1717,9 @@ fn open_submenu(el: &UIElement) -> Option<ActionPath> {
 /// 5. [`UILegacyIAccessiblePattern::do_default_action`] — broad
 ///    MSAA-compatible fallback that often works when the modern patterns
 ///    aren't exposed.
-/// 6. [`UIElement::click`] — synthesized mouse click. Last resort: warps
-///    the cursor and is the only thing that works for some pre-UIA Win32
-///    controls. We prefer never to hit this path.
+/// 6. [`click_at`] — synthesized mouse click. Last resort: jumps the
+///    pointer there and back, and is the only thing that works for some
+///    pre-UIA Win32 controls. We prefer never to hit this path.
 fn invoke_smart(el: &UIElement) -> anyhow::Result<ActionPath> {
     if let Ok(p) = el.get_pattern::<UIInvokePattern>() {
         if p.invoke().is_ok() {
@@ -1761,7 +1749,7 @@ fn invoke_smart(el: &UIElement) -> anyhow::Result<ActionPath> {
             return Ok(ActionPath::LegacyDefaultAction);
         }
     }
-    el.click().context("element.click() failed")?;
+    click_at(el, None, ClickButton::Left, 1).context("synthesizing click failed")?;
     Ok(ActionPath::MouseFallback)
 }
 

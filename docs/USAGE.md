@@ -48,6 +48,8 @@ The app you're using keeps keyboard focus while the hints show, so its open menu
 
 Clicking, turning the mouse wheel or switching windows closes the hints (the click still reaches the app). Shortcuts with `Alt` or `Win` (`Alt + Tab`, `Win + D`) still work and close the hints too.
 
+When a pick needs a real mouse click (a double-click, or an element that doesn't answer accessibility requests), the pointer jumps to the element's centre, clicks, and jumps back to where it was. A right-click leaves the pointer on the element, where its context menu opens.
+
 ### Picking from an open menu
 
 When the app has a menu open (a context menu, a menu from its menu bar, or a submenu), the element hotkey labels **only that menu's items**, whatever the scope. Type a label to pick the item. Esc closes the labels and leaves the menu open, so you can carry on with the arrow keys or the mouse. Disabled items get no label.

@@ -10,7 +10,7 @@ page. The harness reads only that page's title.
 | Case | What it does | Passes when |
 |---|---|---|
 | `pick-click` | Types the label drawn over a button | That button got a click, and no key reached the page |
-| `pick-modifiers` | Types a label with Shift, Ctrl or Ctrl+Shift on the last key | Shift right-clicks; Ctrl and Ctrl+Shift double-click |
+| `pick-modifiers` | Types a label with Shift, Ctrl or Ctrl+Shift on the last key | Shift right-clicks and leaves the pointer on the button; Ctrl and Ctrl+Shift double-click and put the pointer back exactly where the harness parked it |
 | `prefix-backspace` | Types the first char of another multi-char label, Backspace, then the right label | The right button is clicked and no key leaked (falls back to Backspace on an empty prefix when every label is one char) |
 | `esc-cancel` | Shows labels, presses Esc | Labels close, nothing is clicked, Esc doesn't reach the page |
 | `focus-kept` | Shows labels and watches the foreground window for 300 ms | The target stays the foreground window the whole time |

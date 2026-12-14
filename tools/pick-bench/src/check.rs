@@ -555,6 +555,8 @@ fn pick_click(rig: &mut Rig, rep: usize) -> CaseResult {
 }
 
 /// Shift on the last key right-clicks, Ctrl (and Ctrl+Shift) double-clicks.
+/// A double-click puts the pointer back where it was; a right-click leaves
+/// it on the element, where its context menu opens (#46).
 fn pick_modifiers(rig: &mut Rig, rep: usize) -> CaseResult {
     const SHIFT: u16 = 0x10;
     const CTRL: u16 = 0x11;
@@ -565,6 +567,12 @@ fn pick_modifiers(rig: &mut Rig, rep: usize) -> CaseResult {
     };
     let s0 = ready_page(rig)?;
     let id = button_id(rep, 1);
+    // Park the pointer low on the page, away from the buttons.
+    let Some(win) = window::rect(rig.target.hwnd) else {
+        bail!("can't read the fixture window's rectangle");
+    };
+    let park = (win[0] + 40 + rep as i32, win[1] + win[3] - 40);
+    input::move_pointer(park.0, park.1)?;
     let (overlay, label) = match show_and_find(rig, &id)? {
         Ok(x) => x,
         Err(why) => fail!("{why}"),
@@ -594,6 +602,23 @@ fn pick_modifiers(rig: &mut Rig, rep: usize) -> CaseResult {
     });
     if !ok {
         fail!("{name}: got {last_seen:?}, wanted {want}");
+    }
+    let at = input::pointer();
+    if want_kind == "dbl" {
+        if at != park {
+            fail!("{name}: pointer at {at:?}, not put back at {park:?}");
+        }
+    } else {
+        let Some(r) = rig.uia.rect_of_id(rig.target.hwnd, &id) else {
+            bail!("UI Automation can't find #{id} after the click");
+        };
+        let inside = at.0 >= r[0] && at.0 < r[0] + r[2] && at.1 >= r[1] && at.1 < r[1] + r[3];
+        if !inside {
+            fail!("{name}: pointer at {at:?}, not on #{id} {r:?}");
+        }
+        // Close the context menu so the next case starts clean.
+        input::tap(0x1B)?;
+        pump_sleep(Duration::from_millis(100));
     }
     Ok(Ok(name.into()))
 }

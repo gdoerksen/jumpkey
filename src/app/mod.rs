@@ -11,6 +11,8 @@
 //!   (search and perform), and the neutral types it speaks (window
 //!   references, pick context, outcomes).
 //! - [`anchor`]: where the shortest labels radiate from.
+//! - [`click`]: the pointer steps of a synthesized click, and when the
+//!   pointer goes back.
 //! - [`hints`]: what the overlay draws, and the modifier the user held.
 //! - [`layout`]: where each label's badge goes, monitor by monitor.
 //! - [`pick`]: the label matcher the overlay runs on each key.
@@ -31,6 +33,7 @@
 //! snapshot.
 
 pub mod anchor;
+pub mod click;
 pub mod driver;
 pub mod hints;
 pub mod keys;
