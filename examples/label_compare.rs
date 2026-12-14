@@ -823,7 +823,7 @@ mod imp {
             HintStyle::windows()
         }
         .scaled_for_dpi(scale);
-        let fh = style.font_height;
+        let fh = style.layout.font_height;
         let (ox, oy) = (200, 200);
         // Element targets small and spaced so callouts sit below each;
         // window targets wide so badge + title pill fit inside.

@@ -22,10 +22,8 @@ mod benches {
     fn styles() -> Vec<(&'static str, HintStyle)> {
         let scale = bench::dpi_scale();
         let callout = HintStyle::elements().scaled_for_dpi(scale);
-        let rect = HintStyle {
-            shape: BadgeShape::Rect,
-            ..callout
-        };
+        let mut rect = callout;
+        rect.layout.shape = BadgeShape::Rect;
         vec![("rect", rect), ("callout", callout)]
     }
 
