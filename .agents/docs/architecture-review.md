@@ -475,7 +475,7 @@ from yet more sources.
 
 ## 12. The overlay redraws the whole virtual desktop on every keystroke
 
-> **Status (2026-12-13):** **fixed in step 7a PR 3, not yet measured.** One layered window per monitor that has labels, each with a DIB its monitor's size, created on first use and kept (rebuilt if the monitor moves or resizes). A keystroke redraws only monitors whose visible labels changed and hides a monitor left with no match (`app::layout::retype`). Telemetry: `overlay_px` (sum of the windows drawn), `render`/`show` `monitors`, `retype` `monitors_redrawn`. Expected on the owner's desk: an active-window pick on the primary draws 3440 × 1440 instead of 8330 × 2160. The memory and keystroke A/B is still to run.
+> **Status (2026-12-13):** **fixed in step 7a PR 3, measured.** One layered window per monitor that has labels, each with a DIB its monitor's size, created on first use and kept (rebuilt if the monitor moves or resizes). A keystroke redraws only monitors whose visible labels changed and hides a monitor left with no match (`app::layout::retype`). Telemetry: `overlay_px` (sum of the windows drawn), `render`/`show` `monitors`, `retype` `monitors_redrawn`. Measured (A/B against main): an active-window pick on the primary draws 3440 × 1440 instead of 8330 × 2160; one key's redraw p50 11.8 → 2.9 ms; first frame 8.8 → 2.7 ms; private bytes 83 → 33 MB; hotkey → visible faster in all 30 baseline rows (`.agents/benchmarks/log.md`).
 
 > **Status (2026-11-21):** open, and visible in the measurements: the owner's three monitors make a buffer of at least 8330 × 2160 × 4 bytes ≈ 72 MB, which matches jumpkey's 75–85 MB private bytes in the baseline. Drawing a dense-list overlay takes ~19 ms (telemetry).
 
