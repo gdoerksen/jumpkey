@@ -37,8 +37,11 @@
 //! same way: the menu that is open then (the one the submenu came from)
 //! gets labels, and with none left the pick labels the app as usual.
 //! The menus spike saw every submenu appear 7–24 ms after it was opened
-//! and never move afterwards, so the first different menu is labelled
-//! at once; after [`MenuTiming::cap`] whatever is open is labelled.
+//! and never move afterwards, but VS Code fills a submenu in over a few
+//! frames, and right after Esc closes one of its submenus there can be
+//! a moment with no menu found. So a new reading is taken once it has
+//! held for [`MenuTiming::settle`]; after [`MenuTiming::cap`] whatever
+//! is open is labelled.
 //!
 //! VS Code's menu-bar items report no submenu, so after a plain pick of
 //! any menu item that wasn't on a menu the search waits too, but only a
@@ -48,7 +51,9 @@
 use std::time::{Duration, Instant};
 
 use super::snapshot::Snapshot;
-use super::source::{ElementSource, MenuProbe, MenuWait, PickContext, SearchRequest, WindowRef};
+use super::source::{
+    ElementSource, MenuProbe, MenuSig, MenuWait, PickContext, SearchRequest, WindowRef,
+};
 
 /// How long to wait before asking again about an open menu whose items
 /// couldn't be read.
@@ -66,6 +71,11 @@ pub struct MenuTiming {
     pub retry: Duration,
     /// Between looks for the next menu, while waiting for one.
     pub poll: Duration,
+    /// How long a new reading (another menu, or none) must hold before
+    /// it is taken. VS Code fills a submenu in over a few frames, and
+    /// right after Esc closes a submenu there can be a moment with no
+    /// menu found at all; labelling either would be wrong.
+    pub settle: Duration,
     /// The longest a search waits for the next menu (owner: 500 ms).
     pub cap: Duration,
     /// The longest it waits when no menu may open at all
@@ -78,6 +88,7 @@ impl MenuTiming {
     pub const LIVE: Self = Self {
         retry: MENU_RETRY,
         poll: Duration::from_millis(10),
+        settle: Duration::from_millis(30),
         cap: Duration::from_millis(500),
         tentative_cap: Duration::from_millis(250),
     };
@@ -141,9 +152,10 @@ fn in_window_menu<S: ElementSource>(
     }
 }
 
-/// Take the step `wait` describes and wait for the open menu to change:
-/// the menu that is open then, or after [`MenuTiming::cap`] whatever
-/// menu is open (`None`: none).
+/// Take the step `wait` describes and wait for the open menu to change
+/// and hold ([`MenuTiming::settle`]): the menu that is open then
+/// (`None`: none), or after [`MenuTiming::cap`] whatever menu is open.
+/// A tentative wait whose menu never changed finds nothing.
 fn wait_for_menu<S: ElementSource>(
     source: &mut S,
     ctx: &PickContext,
@@ -169,11 +181,23 @@ fn wait_for_menu<S: ElementSource>(
     };
     let started = Instant::now();
     let mut polls = 0u64;
+    // The latest reading (its menu, `None` for none) and since when it
+    // has held.
+    let mut seen: Option<(Option<MenuSig>, Instant)> = None;
     loop {
         polls += 1;
         let menu = any_menu(source, ctx);
-        let changed = menu.as_ref().and_then(Snapshot::menu_sig) != wait.from;
-        if changed || started.elapsed() >= cap {
+        let sig = menu.as_ref().and_then(Snapshot::menu_sig);
+        let now = Instant::now();
+        let steady = match seen {
+            Some((before, since)) if before == sig => now - since >= timing.settle,
+            _ => {
+                seen = Some((sig, now));
+                false
+            }
+        };
+        let changed = sig != wait.from;
+        if (changed && steady) || now - started >= cap {
             crate::tel_record!(span, "polls", polls);
             crate::tel_record!(span, "changed", changed);
             if !changed {
@@ -181,6 +205,10 @@ fn wait_for_menu<S: ElementSource>(
                     polls,
                     "the menu didn't change in time; labelling what is open"
                 );
+                if wait.tentative.is_some() {
+                    // The action opened nothing.
+                    return None;
+                }
             }
             return menu;
         }
@@ -431,6 +459,7 @@ mod tests {
     const TIMING: MenuTiming = MenuTiming {
         retry: Duration::ZERO,
         poll: Duration::ZERO,
+        settle: Duration::ZERO,
         cap: Duration::from_secs(5),
         tentative_cap: Duration::from_secs(5),
     };
@@ -582,16 +611,18 @@ mod tests {
             Ok(menu(PARENT, MenuKind::Popup)),
             Ok(menu(PARENT, MenuKind::Popup)),
             Ok(menu(SUB, MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
         ]);
         let s = run(&mut fake, &waiting(sig(PARENT), false));
         assert_eq!(names(&s), SUB);
-        assert_eq!((fake.probed, fake.searched, fake.closed_levels), (3, 0, 0));
+        assert_eq!((fake.probed, fake.searched, fake.closed_levels), (4, 0, 0));
     }
 
     #[test]
     fn going_up_closes_a_level_and_labels_the_menu_below() {
         let mut fake = Fake::new(vec![
             Ok(menu(SUB, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
             Ok(menu(PARENT, MenuKind::Popup)),
         ]);
         let s = run(&mut fake, &waiting(sig(SUB), true));
@@ -605,7 +636,7 @@ mod tests {
         let s = run(&mut fake, &waiting(sig(PARENT), true));
         assert_eq!(names(&s), ["page", "button"]);
         assert_eq!(s.menu(), None);
-        assert_eq!((fake.closed_levels, fake.probed, fake.searched), (1, 2, 1));
+        assert_eq!((fake.closed_levels, fake.probed, fake.searched), (1, 3, 1));
     }
 
     #[test]
@@ -622,10 +653,14 @@ mod tests {
 
     #[test]
     fn a_menu_bar_item_labels_the_menu_it_opens() {
-        let mut fake = Fake::new(vec![Ok(MenuProbe::None), Ok(menu(PARENT, MenuKind::Popup))]);
+        let mut fake = Fake::new(vec![
+            Ok(MenuProbe::None),
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
+        ]);
         let s = run(&mut fake, &waiting(None, false));
         assert_eq!(names(&s), PARENT);
-        assert_eq!((fake.probed, fake.searched), (2, 0));
+        assert_eq!((fake.probed, fake.searched), (3, 0));
     }
 
     #[test]
@@ -645,12 +680,58 @@ mod tests {
         let in_window = |items| Ok(Some(snapshot(items).in_menu(MenuKind::InWindow)));
         let mut fake = Fake::new(vec![])
             .with_in_window(in_window(PARENT))
+            .with_in_window(in_window(SUB))
             .with_in_window(in_window(SUB));
         let from = snapshot(PARENT).in_menu(MenuKind::InWindow).menu_sig();
         let s = run(&mut fake, &waiting(from, false));
         assert_eq!(names(&s), SUB);
         assert_eq!(s.menu(), Some(MenuKind::InWindow));
-        assert_eq!((fake.asked_in_window, fake.searched), (2, 0));
+        assert_eq!((fake.asked_in_window, fake.searched), (3, 0));
+    }
+
+    #[test]
+    fn a_submenu_still_filling_in_is_labelled_once_it_holds() {
+        // VS Code draws a submenu's items over a few frames.
+        let mut fake = Fake::new(vec![
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(&["a.txt"], MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &waiting(sig(PARENT), false));
+        assert_eq!(names(&s), SUB, "all of its items");
+    }
+
+    #[test]
+    fn a_moment_with_no_menu_after_going_up_isnt_taken_for_none() {
+        // Right after Esc closes a VS Code submenu, the focus can be
+        // between menus for a moment.
+        let mut fake = Fake::new(vec![
+            Ok(menu(SUB, MenuKind::Popup)),
+            Ok(MenuProbe::None),
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &waiting(sig(SUB), true));
+        assert_eq!(names(&s), PARENT);
+        assert_eq!(fake.searched, 0, "the app isn't labelled");
+    }
+
+    #[test]
+    fn a_new_reading_must_hold_for_the_settle_time() {
+        let mut fake = Fake::new(vec![]);
+        for _ in 0..1000 {
+            fake.probes.push_back(Ok(menu(SUB, MenuKind::Popup)));
+        }
+        let timing = MenuTiming {
+            poll: Duration::from_millis(1),
+            settle: Duration::from_millis(20),
+            ..TIMING
+        };
+        let started = Instant::now();
+        let s = search_for_pick(&mut fake, &waiting(sig(PARENT), false), &timing).unwrap();
+        assert_eq!(names(&s), SUB);
+        assert!(started.elapsed() >= Duration::from_millis(20));
     }
 
     fn tentative(from: Option<crate::app::MenuSig>) -> SearchRequest {
@@ -667,7 +748,11 @@ mod tests {
 
     #[test]
     fn a_menu_bar_item_without_a_known_submenu_labels_the_menu_that_opens() {
-        let mut fake = Fake::new(vec![Ok(MenuProbe::None), Ok(menu(PARENT, MenuKind::Popup))]);
+        let mut fake = Fake::new(vec![
+            Ok(MenuProbe::None),
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
+        ]);
         let s = run(&mut fake, &tentative(None));
         assert_eq!(names(&s), PARENT);
         assert_eq!(fake.searched, 0);
@@ -683,6 +768,42 @@ mod tests {
         let s = search_for_pick(&mut fake, &tentative(None), &timing).unwrap();
         assert!(s.is_empty(), "the action was all there was");
         assert_eq!(fake.searched, 0, "the app isn't labelled again");
+    }
+
+    #[test]
+    fn a_tentative_wait_from_a_menu_that_stays_finds_nothing() {
+        // A double-click on a menu item that opened nothing.
+        let mut fake = Fake::new(vec![]);
+        for _ in 0..3 {
+            fake.probes.push_back(Ok(menu(PARENT, MenuKind::Popup)));
+        }
+        let timing = MenuTiming {
+            tentative_cap: Duration::ZERO,
+            ..TIMING
+        };
+        let s = search_for_pick(&mut fake, &tentative(sig(PARENT)), &timing).unwrap();
+        assert!(s.is_empty(), "the same menu isn't labelled again");
+        assert_eq!(fake.searched, 0);
+    }
+
+    #[test]
+    fn a_tentative_wait_from_a_menu_that_closed_finds_nothing() {
+        let mut fake = Fake::new(vec![Ok(MenuProbe::None), Ok(MenuProbe::None)]);
+        let s = run(&mut fake, &tentative(sig(PARENT)));
+        assert!(s.is_empty());
+        assert_eq!(fake.searched, 0);
+    }
+
+    #[test]
+    fn a_tentative_wait_from_a_menu_labels_the_menu_it_opened() {
+        // A double-click on a submenu item.
+        let mut fake = Fake::new(vec![
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &tentative(sig(PARENT)));
+        assert_eq!(names(&s), SUB);
     }
 
     #[test]

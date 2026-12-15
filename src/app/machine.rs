@@ -41,7 +41,10 @@
 //!   for the submenu, and shows its labels, when the request follows
 //!   submenus. Backspace with nothing typed on a menu's labels closes
 //!   that menu level and labels what is open then: the menu it came
-//!   from, or, with none left, the app (owner, 2026-12-13). Both are
+//!   from, or, with none left, the app (owner, 2026-12-13). On labels
+//!   that aren't a menu's it cancels the pick (owner, 2026-12-14). A
+//!   double- or right-click on a menu item looks briefly for a menu it
+//!   opened, as a plain pick of a menu-bar item does. The steps are
 //!   searches of the same pick, like a re-search, so they can be
 //!   cancelled the same way and the pick keeps one record.
 
@@ -125,6 +128,8 @@ pub enum CancelBy {
     /// The main thread didn't take input for 2 s, so the keyboard hook
     /// let keys through and the pick closed.
     Stalled,
+    /// Backspace with nothing typed, on labels that aren't a menu's.
+    Backspace,
 }
 
 impl CancelBy {
@@ -140,6 +145,7 @@ impl CancelBy {
             Self::OtherHotkey => "other_hotkey",
             Self::Quit => "quit",
             Self::Stalled => "stalled",
+            Self::Backspace => "backspace",
         }
     }
 }
@@ -385,7 +391,7 @@ struct Running {
     menu: Option<MenuKind>,
     /// The menu whose labels showed, if they were a menu's.
     menu_sig: Option<MenuSig>,
-    /// A plain pick of a menu item (an element pick with no modifier).
+    /// An element pick of a menu item.
     menu_item: bool,
     keys: u32,
     backspaces: u32,
@@ -614,8 +620,13 @@ impl<H> Machine<H> {
                 if key == PickKey::Backspace && p.session.typed().is_empty() {
                     if let Some(from) = p.snapshot.menu_sig() {
                         self.menu_back(from, out);
-                        return;
+                    } else {
+                        // Nothing left to go back to: the pick is over
+                        // (owner, 2026-12-14).
+                        p.backspaces += 1;
+                        self.end_live(PickEnd::Cancelled(CancelBy::Backspace), out);
                     }
+                    return;
                 }
                 let step = p.session.on_key(key, modifier);
                 if step.typed_a_char() {
@@ -664,7 +675,6 @@ impl<H> Machine<H> {
             menu: p.snapshot.menu(),
             menu_sig: p.snapshot.menu_sig(),
             menu_item: p.req.kind == PickKind::Element
-                && modifier == Some(PickModifier::None)
                 && p.snapshot
                     .elements()
                     .get(index)
@@ -803,11 +813,13 @@ impl<H> Machine<H> {
         // A submenu opened: go on into it, if the pick follows submenus
         // and the user hasn't moved on. A menu item invoked outside any
         // menu (a menu-bar item that doesn't report its menu, as in VS
-        // Code) may have opened one: look, briefly.
+        // Code), or double- or right-clicked anywhere, may have opened
+        // one: look, briefly.
         let search = running.req.search;
+        let clicked = running.modifier.is_some_and(|m| m != PickModifier::None);
         let step = match outcome {
             Outcome::Done(ActionPath::Submenu) => Some(None),
-            Outcome::Done(path) if running.menu_item && running.menu_sig.is_none() => {
+            Outcome::Done(path) if running.menu_item && (running.menu_sig.is_none() || clicked) => {
                 Some(Some(path))
             }
             _ => None,
@@ -1253,18 +1265,11 @@ pub(crate) mod tests {
         r.pick(PickKind::Element);
         r.found(1, &["x", "y"]);
         assert_eq!(r.input(key('z')), ["typed#1 \"\""], "wrong letter resets");
-        assert_eq!(
-            r.input(Input::Key {
-                key: PickKey::Backspace,
-                modifier: PickModifier::None
-            }),
-            ["typed#1 \"\""]
-        );
         assert!(r.input(key(',')).is_empty(), "stray non-letter ignored");
         r.input(key('b'));
         r.done(1);
         let s = r.summary();
-        assert_eq!((s.keys, s.backspaces, s.count), (2, 1, 2));
+        assert_eq!((s.keys, s.backspaces, s.count), (2, 0, 2));
     }
 
     #[test]
@@ -1760,13 +1765,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_a_plain_pick_of_a_menu_item_off_a_menu_looks_for_one() {
-        // A modifier: a right-click or double-click, not "open".
-        let mut r = Rig::new();
-        r.cmd(menu_pick(true));
-        found_bar(&mut r, 1, &["file", "edit"]);
-        r.input(key_mod('a', PickModifier::Shift));
-        assert_eq!(r.done(1), ["end#1 picked"]);
+    fn a_double_or_right_click_on_a_menu_item_looks_for_a_menu() {
+        for modifier in [PickModifier::Ctrl, PickModifier::Shift] {
+            // On a menu-bar item.
+            let mut r = Rig::new();
+            r.cmd(menu_pick(true));
+            found_bar(&mut r, 1, &["file", "edit"]);
+            r.input(key_mod('a', modifier));
+            assert_eq!(r.done(1), ["search#1 Element"]);
+            assert_eq!(r.searched().search.menu_wait.unwrap().from, None);
+            // On a menu: from that menu.
+            let mut r = Rig::new();
+            r.cmd(menu_pick(true));
+            let menu = menu_bar(&["new", "recent"]).in_menu(MenuKind::InWindow);
+            let from = menu.menu_sig();
+            r.send(Event::SearchDone {
+                req: ReqId(1),
+                result: Ok(menu),
+            });
+            r.input(key_mod('a', modifier));
+            assert_eq!(r.done(1), ["search#1 Element"]);
+            let wait = r.searched().search.menu_wait.unwrap();
+            assert_eq!((wait.from, wait.close_level), (from, false));
+            assert!(wait.tentative.is_some());
+        }
+    }
+
+    #[test]
+    fn only_menu_items_look_for_a_menu() {
         // Buttons.
         let mut r = Rig::new();
         r.cmd(menu_pick(true));
@@ -1831,12 +1857,14 @@ pub(crate) mod tests {
             "then up"
         );
 
-        // Labels that aren't a menu's: Backspace never leaves them.
+        // Labels that aren't a menu's: Backspace with nothing typed
+        // closes them (owner, 2026-12-14).
         let mut r = Rig::new();
         r.cmd(menu_pick(true));
         r.found(1, &["x", "y"]);
-        assert_eq!(r.input(BACKSPACE), ["typed#1 \"\""]);
-        assert_eq!(r.m.state_name(), "picking");
+        assert_eq!(r.input(BACKSPACE), ["hide#1", "end#1 cancelled backspace"]);
+        assert_eq!(r.summary().backspaces, 1);
+        assert_eq!(r.m.state_name(), "idle");
     }
 
     #[test]
@@ -2078,7 +2106,8 @@ pub(crate) mod tests {
                 2 => Event::Command(Command::Scroll),
                 3 => Event::Command(Command::Settings),
                 4 => Event::Input(ESC),
-                5 => Event::Input(Input::Key {
+                // Rarer: with nothing typed it ends the pick.
+                5 if rng.below(3) == 0 => Event::Input(Input::Key {
                     key: PickKey::Backspace,
                     modifier: PickModifier::None,
                 }),

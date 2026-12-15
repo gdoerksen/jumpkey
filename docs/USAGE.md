@@ -20,7 +20,7 @@ The full guide. For the short version, see the [README](../README.md#quick-start
 | Pick window   | `Ctrl + Alt + Space`    | Hints every visible top-level window on all monitors. Type a hint to focus it (minimized windows are restored). |
 | Scroll mode   | `Ctrl + Alt + J`        | Scroll the focused window from the keyboard (see [Scroll mode](#scroll-mode)).     |
 | Settings      | `Ctrl + Shift + ,`      | Open the Settings dialog.                                                          |
-| Backspace     | `Backspace`             | Drop the last typed character.                                                     |
+| Backspace     | `Backspace`             | Drop the last typed character. With nothing typed, close the labels (on a menu: go back up a menu). |
 | Cancel        | `Esc`                   | Close the hints without doing anything.                                            |
 | Close         | the same hotkey again   | Close the hints (pressing it twice never opens them twice).                        |
 
@@ -56,7 +56,7 @@ When the app has a menu open (a context menu, a menu from its menu bar, or a sub
 
 This works for classic Windows menus, browser and Electron menus (Vivaldi, Chrome, Edge), and the newer menus of Windows Terminal and File Explorer. It also works for menus drawn inside the app's window, like VS Code's, as long as the keyboard focus is in the menu.
 
-Picking an item that has a submenu opens the submenu and labels it, so you can go down a chain of menus by typing labels. Picking a menu-bar item (File, Edit, …) opens its menu and labels it the same way. **Backspace** with nothing typed closes the innermost menu and labels the one below; on the first menu it closes the menu and labels the app as a normal pick would. To have a submenu open without labels, set `auto_reshow = false` under `[menus]` in `config.toml`. The window picker ignores open menus.
+Picking an item that has a submenu opens the submenu and labels it, so you can go down a chain of menus by typing labels. Picking a menu-bar item (File, Edit, …) opens its menu and labels it the same way. **Backspace** with nothing typed closes the innermost menu and labels the one below; on the first menu it closes the menu and labels the app as a normal pick would, and one more Backspace closes those labels. A double-click (`Ctrl`) or right-click (`Shift`) on a menu item labels any menu it opens too. To have a submenu open without labels, set `auto_reshow = false` under `[menus]` in `config.toml`. The window picker ignores open menus.
 
 While labels move to the next menu, the keys you type are held back from the app (a letter there would pick a menu item by its shortcut), so wait for the new labels before typing. A submenu with no item you can pick (all disabled) gets no labels; after half a second the menu it came from is labelled again.
 
