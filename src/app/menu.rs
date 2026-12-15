@@ -1,0 +1,513 @@
+//! Labels on an open menu (roadmap step 7b, PR 1).
+//!
+//! When the element hotkey arrives while the target app has a menu open,
+//! only that menu's items get labels: the page under a context menu, or
+//! the rest of the app under its File menu, is not what the user wants
+//! to pick then. The experimental `label_only_menu` setting turns this
+//! off ([`SearchRequest::menus`]).
+//!
+//! The decision lives here; finding the menu is the backend's job
+//! ([`ElementSource::find_open_menu`]). The menu spike (branch
+//! `spike/menus`) found two shapes:
+//!
+//! - **Popup menus** (Win32, Chromium, XAML, WinUI) are top-level windows
+//!   of the app's process, above its window in z-order.
+//!   [`menu_candidates`] picks those out of the window list.
+//! - **In-window menus** (VS Code) are drawn inside the app's window;
+//!   the backend finds them from the focused element. Asking an app for
+//!   its focus takes UI Automation a few milliseconds, so the Windows
+//!   backend tracks the focus in the background instead.
+//!
+//! A Win32 menu opened for the first time can show before UI Automation
+//! sees its items, so an open menu with no items is asked for again
+//! once, after [`MENU_RETRY`]. If there is still nothing to label, the
+//! pick searches as usual.
+//!
+//! The window picker never looks for menus (owner decision): its search
+//! doesn't come through here.
+
+use std::time::Duration;
+
+use super::snapshot::Snapshot;
+use super::source::{ElementSource, MenuProbe, PickContext, SearchRequest, WindowRef};
+
+/// How long to wait before asking again about an open menu whose items
+/// couldn't be read.
+pub const MENU_RETRY: Duration = Duration::from_millis(60);
+
+/// At most this many windows above the target are searched for menu
+/// items. A menu and its submenus are a handful; more than this is some
+/// other always-on-top window of the app.
+pub const MAX_MENU_CANDIDATES: usize = 6;
+
+/// The search a pick runs: the open menu's items when
+/// [`SearchRequest::menus`] is set and the target's app has a menu open,
+/// otherwise the usual search of the request's scope.
+///
+/// Popup menus are looked for first ([`ElementSource::find_open_menu`]),
+/// then a menu drawn inside the window
+/// ([`ElementSource::find_in_window_menu`]); both before the search, so
+/// a menu's labels don't wait for a walk that would be thrown away.
+///
+/// A failure to look for a menu is logged and ignored: a pick should
+/// never fail because of the menu check.
+pub fn search_for_pick<S: ElementSource>(
+    source: &mut S,
+    req: &SearchRequest,
+    retry: Duration,
+) -> anyhow::Result<Snapshot<S::Handle>> {
+    if !req.menus || req.ctx.target.is_none() {
+        return source.search(req);
+    }
+    if let Some(menu) = open_menu(source, &req.ctx, retry) {
+        return Ok(menu);
+    }
+    let span = crate::tel_span!("menu_in_window").entered();
+    let menu = source.find_in_window_menu(&req.ctx);
+    drop(span);
+    match menu {
+        Ok(Some(menu)) if !menu.is_empty() => return Ok(menu),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "looking for an in-window menu failed");
+        }
+    }
+    source.search(req)
+}
+
+/// The open menu's items, asking a second time if a menu is open but
+/// had no items yet.
+fn open_menu<S: ElementSource>(
+    source: &mut S,
+    ctx: &PickContext,
+    retry: Duration,
+) -> Option<Snapshot<S::Handle>> {
+    let span = crate::tel_span!("menu_probe", tries = 1u64).entered();
+    for attempt in 0..2 {
+        let waiting = match source.find_open_menu(ctx) {
+            Ok(MenuProbe::Found(menu)) if !menu.is_empty() => return Some(menu),
+            Ok(MenuProbe::Found(_)) | Ok(MenuProbe::Empty) => true,
+            Ok(MenuProbe::None) => false,
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "looking for an open menu failed");
+                false
+            }
+        };
+        if !waiting || attempt == 1 {
+            break;
+        }
+        tracing::debug!("a menu is open but has no items yet; asking again");
+        std::thread::sleep(retry);
+        crate::tel_record!(span, "tries", 2u64);
+    }
+    drop(span);
+    None
+}
+
+/// A top-level window, as [`menu_candidates`] needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TopWindow {
+    /// The window.
+    pub window: WindowRef,
+    /// Its process.
+    pub process: u32,
+    /// Visible, with a non-empty frame.
+    pub shown: bool,
+    /// A popup window (`WS_POPUP`): every menu window is one.
+    pub popup: bool,
+    /// A window that doesn't take focus when clicked
+    /// (`WS_EX_NOACTIVATE`), or one always on top (`WS_EX_TOPMOST`):
+    /// every menu window is one or the other, unlike the bubbles and
+    /// panels a browser keeps above its window.
+    pub floating: bool,
+    /// A drop shadow drawn for another window (Windows' `SysShadow`):
+    /// never a menu itself.
+    pub shadow: bool,
+}
+
+/// The windows that may be `target`'s open menus, topmost first:
+/// shown, floating popup windows of the target's process that are
+/// above it in z-order.
+/// `windows` is the whole list, topmost first. Empty when `target` isn't
+/// in it.
+///
+/// A candidate is only a menu if it has menu items; the backend checks
+/// that, in this order, and takes the first that does.
+pub fn menu_candidates(windows: &[TopWindow], target: WindowRef) -> Vec<WindowRef> {
+    let Some(at) = windows.iter().position(|w| w.window == target) else {
+        return Vec::new();
+    };
+    let process = windows[at].process;
+    windows[..at]
+        .iter()
+        .filter(|w| w.process == process && w.shown && w.popup && w.floating && !w.shadow)
+        .map(|w| w.window)
+        .take(MAX_MENU_CANDIDATES)
+        .collect()
+}
+
+/// What a background focus watcher last saw, for deciding whether a pick
+/// can skip asking the app where the keyboard focus is (finding
+/// in-window menus; the Windows `FocusWatcher`).
+///
+/// The watcher counts focus changes; a check records the count it
+/// started from and what it found. A check's answer holds until the
+/// count moves on, and only while the watcher is running: with no
+/// watcher nothing counts the changes, so an answer recorded by a pick
+/// would otherwise be trusted forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusRecord {
+    watching: bool,
+    checked: u64,
+    menu_root: Option<WindowRef>,
+}
+
+impl FocusRecord {
+    /// Nothing recorded and no watcher yet.
+    pub const fn new() -> Self {
+        Self {
+            watching: false,
+            checked: 0,
+            menu_root: None,
+        }
+    }
+
+    /// The watcher is counting focus changes from now on (or, with
+    /// `false`, has stopped).
+    pub fn set_watching(&mut self, watching: bool) {
+        self.watching = watching;
+    }
+
+    /// Record a check that started at focus change `seq`: the top-level
+    /// window whose in-window menu had the focus, if any. An older check
+    /// than the one recorded is dropped (a pick's check and the
+    /// watcher's can finish in either order).
+    pub fn record(&mut self, seq: u64, menu_root: Option<WindowRef>) {
+        if seq >= self.checked {
+            self.checked = seq;
+            self.menu_root = menu_root;
+        }
+    }
+
+    /// The recorded answer if it still holds at focus change `seq`:
+    /// `Some(Some(root))` for a menu in `root`, `Some(None)` for no
+    /// menu. `None` when the focus has changed since, or no watcher is
+    /// running: ask the app.
+    pub fn known(&self, seq: u64) -> Option<Option<WindowRef>> {
+        (self.watching && self.checked == seq).then_some(self.menu_root)
+    }
+}
+
+impl Default for FocusRecord {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::action::Action;
+    use crate::app::machine::tests::{snapshot, Names};
+    use crate::app::snapshot::Chosen;
+    use crate::app::source::{MenuKind, Outcome, PreCheck};
+    use crate::config::ScopeMode;
+
+    /// Answers menu probes from a script, and searches with two buttons.
+    struct Fake {
+        probes: VecDeque<anyhow::Result<MenuProbe<Names>>>,
+        probed: usize,
+        searched: usize,
+        /// The in-window answer (asked after the search), and how often
+        /// it was asked; whether the search had run by then.
+        in_window: Option<anyhow::Result<Option<Snapshot<Names>>>>,
+        asked_in_window: usize,
+        searched_before_in_window: bool,
+        search_fails: bool,
+    }
+
+    impl Fake {
+        fn new(probes: Vec<anyhow::Result<MenuProbe<Names>>>) -> Self {
+            Self {
+                probes: probes.into(),
+                probed: 0,
+                searched: 0,
+                in_window: None,
+                asked_in_window: 0,
+                searched_before_in_window: false,
+                search_fails: false,
+            }
+        }
+
+        fn with_in_window(mut self, answer: anyhow::Result<Option<Snapshot<Names>>>) -> Self {
+            self.in_window = Some(answer);
+            self
+        }
+    }
+
+    impl ElementSource for Fake {
+        type Handle = Names;
+
+        fn search(&mut self, _: &SearchRequest) -> anyhow::Result<Snapshot<Names>> {
+            self.searched += 1;
+            if self.search_fails {
+                anyhow::bail!("walk failed");
+            }
+            Ok(snapshot(&["page", "button"]))
+        }
+
+        fn perform(&self, _: &Chosen<Names>, _: &Action, _: PreCheck) -> Outcome {
+            unreachable!("not acted on in these tests")
+        }
+
+        fn find_open_menu(&mut self, _: &PickContext) -> anyhow::Result<MenuProbe<Names>> {
+            self.probed += 1;
+            self.probes.pop_front().unwrap_or(Ok(MenuProbe::None))
+        }
+
+        fn find_in_window_menu(
+            &mut self,
+            _: &PickContext,
+        ) -> anyhow::Result<Option<Snapshot<Names>>> {
+            self.asked_in_window += 1;
+            self.searched_before_in_window = self.searched > 0;
+            self.in_window.take().unwrap_or(Ok(None))
+        }
+    }
+
+    fn menu(items: &[&'static str], kind: MenuKind) -> MenuProbe<Names> {
+        MenuProbe::Found(snapshot(items).in_menu(kind))
+    }
+
+    fn req(menus: bool) -> SearchRequest {
+        SearchRequest {
+            scope: ScopeMode::AllWindows,
+            ctx: PickContext {
+                target: Some(WindowRef(7)),
+                ..PickContext::default()
+            },
+            fresh: false,
+            menus,
+        }
+    }
+
+    fn names(s: &Snapshot<Names>) -> Vec<&'static str> {
+        s.elements()
+            .iter()
+            .map(|e| s.handle()[crate::app::slot_of(e.id)])
+            .collect()
+    }
+
+    fn run(fake: &mut Fake, req: &SearchRequest) -> Snapshot<Names> {
+        search_for_pick(fake, req, Duration::ZERO).unwrap()
+    }
+
+    #[test]
+    fn an_open_menu_is_all_that_gets_labels() {
+        let mut fake = Fake::new(vec![Ok(menu(&["cut", "copy"], MenuKind::Popup))]);
+        let s = run(&mut fake, &req(true));
+        assert_eq!(names(&s), ["cut", "copy"]);
+        assert_eq!(s.menu(), Some(MenuKind::Popup));
+        assert_eq!(fake.searched, 0, "the scope isn't searched");
+    }
+
+    #[test]
+    fn a_popup_menu_skips_the_in_window_check() {
+        let mut fake = Fake::new(vec![Ok(menu(&["cut"], MenuKind::Popup))])
+            .with_in_window(Ok(Some(snapshot(&["file"]).in_menu(MenuKind::InWindow))));
+        assert_eq!(names(&run(&mut fake, &req(true))), ["cut"]);
+        assert_eq!(fake.asked_in_window, 0);
+    }
+
+    #[test]
+    fn an_in_window_menu_comes_before_the_search() {
+        let mut fake = Fake::new(vec![Ok(MenuProbe::None)]).with_in_window(Ok(Some(
+            snapshot(&["new", "open"]).in_menu(MenuKind::InWindow),
+        )));
+        let s = run(&mut fake, &req(true));
+        assert_eq!(names(&s), ["new", "open"]);
+        assert_eq!(s.menu(), Some(MenuKind::InWindow));
+        assert!(!fake.searched_before_in_window);
+        assert_eq!((fake.searched, fake.asked_in_window), (0, 1), "no search");
+    }
+
+    #[test]
+    fn no_in_window_menu_keeps_the_search() {
+        for answer in [
+            Ok(None),
+            Ok(Some(snapshot(&[]).in_menu(MenuKind::InWindow))),
+            Err(anyhow::anyhow!("focus timed out")),
+        ] {
+            let mut fake = Fake::new(vec![]).with_in_window(answer);
+            assert_eq!(names(&run(&mut fake, &req(true))), ["page", "button"]);
+            assert_eq!(fake.asked_in_window, 1);
+        }
+        let mut fake = Fake::new(vec![]);
+        fake.search_fails = true;
+        assert!(search_for_pick(&mut fake, &req(true), Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn with_no_menu_open_the_scope_is_searched() {
+        let mut fake = Fake::new(vec![Ok(MenuProbe::None)]);
+        let s = run(&mut fake, &req(true));
+        assert_eq!(names(&s), ["page", "button"]);
+        assert_eq!(s.menu(), None);
+        assert_eq!((fake.probed, fake.searched), (1, 1));
+    }
+
+    #[test]
+    fn the_setting_off_never_looks_for_a_menu() {
+        let mut fake = Fake::new(vec![Ok(menu(&["cut"], MenuKind::Popup))]);
+        let s = run(&mut fake, &req(false));
+        assert_eq!(names(&s), ["page", "button"]);
+        assert_eq!((fake.probed, fake.asked_in_window), (0, 0));
+    }
+
+    #[test]
+    fn no_target_window_means_no_menu() {
+        let mut fake = Fake::new(vec![Ok(menu(&["cut"], MenuKind::Popup))]);
+        let r = SearchRequest {
+            ctx: PickContext::default(),
+            ..req(true)
+        };
+        run(&mut fake, &r);
+        assert_eq!((fake.probed, fake.searched), (0, 1));
+    }
+
+    #[test]
+    fn a_menu_without_items_yet_is_asked_for_again_once() {
+        let mut fake = Fake::new(vec![
+            Ok(MenuProbe::Empty),
+            Ok(menu(&["new", "open"], MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &req(true));
+        assert_eq!(names(&s), ["new", "open"]);
+        assert_eq!((fake.probed, fake.searched), (2, 0));
+
+        // An empty snapshot counts as "no items yet" too.
+        let mut fake = Fake::new(vec![
+            Ok(menu(&[], MenuKind::InWindow)),
+            Ok(menu(&["save"], MenuKind::InWindow)),
+        ]);
+        assert_eq!(names(&run(&mut fake, &req(true))), ["save"]);
+    }
+
+    #[test]
+    fn a_menu_still_empty_falls_back_to_the_scope() {
+        let mut fake = Fake::new(vec![Ok(MenuProbe::Empty), Ok(MenuProbe::Empty)]);
+        let s = run(&mut fake, &req(true));
+        assert_eq!(names(&s), ["page", "button"]);
+        assert_eq!((fake.probed, fake.searched), (2, 1), "asked twice, no more");
+    }
+
+    #[test]
+    fn a_failed_menu_check_still_searches() {
+        let mut fake = Fake::new(vec![Err(anyhow::anyhow!("uia timed out"))]);
+        let s = run(&mut fake, &req(true));
+        assert_eq!(names(&s), ["page", "button"]);
+        assert_eq!(
+            (fake.probed, fake.searched),
+            (1, 1),
+            "an error isn't retried"
+        );
+    }
+
+    fn w(id: u64, process: u32) -> TopWindow {
+        TopWindow {
+            window: WindowRef(id),
+            process,
+            shown: true,
+            popup: true,
+            floating: true,
+            shadow: false,
+        }
+    }
+
+    #[test]
+    fn candidates_are_the_apps_windows_above_it() {
+        let target = WindowRef(10);
+        let windows = [
+            w(1, 5), // another app's always-on-top window
+            w(2, 9), // a submenu
+            TopWindow {
+                shadow: true,
+                ..w(3, 9)
+            },
+            w(4, 9), // the menu
+            TopWindow {
+                shown: false,
+                ..w(5, 9)
+            },
+            // Not a popup, or a popup that takes focus (a browser's
+            // bubble): never a menu.
+            TopWindow {
+                popup: false,
+                ..w(6, 9)
+            },
+            TopWindow {
+                floating: false,
+                ..w(7, 9)
+            },
+            w(10, 9), // the target
+            w(11, 9), // below the target: another window of the app
+        ];
+        assert_eq!(
+            menu_candidates(&windows, target),
+            [WindowRef(2), WindowRef(4)],
+            "topmost first, same process, shown floating popups, no shadows"
+        );
+        assert!(menu_candidates(&windows, WindowRef(99)).is_empty());
+        assert!(menu_candidates(&[w(10, 9)], target).is_empty());
+    }
+
+    #[test]
+    fn candidates_are_capped() {
+        let mut windows: Vec<TopWindow> = (1..=20).map(|i| w(i, 3)).collect();
+        windows.push(w(100, 3));
+        let c = menu_candidates(&windows, WindowRef(100));
+        assert_eq!(c.len(), MAX_MENU_CANDIDATES);
+        assert_eq!(c[0], WindowRef(1));
+    }
+
+    #[test]
+    fn with_no_watcher_a_recorded_focus_is_never_trusted() {
+        // The bug this guards against: a pick records what it saw, and
+        // with nothing counting focus changes, the count never moves on.
+        let mut r = FocusRecord::new();
+        r.record(1, None);
+        assert_eq!(r.known(1), None, "no watcher: always ask the app");
+        r.record(1, Some(WindowRef(7)));
+        assert_eq!(r.known(1), None);
+
+        r.set_watching(true);
+        assert_eq!(r.known(1), Some(Some(WindowRef(7))));
+        r.set_watching(false);
+        assert_eq!(r.known(1), None, "a stopped watcher counts nothing either");
+    }
+
+    #[test]
+    fn a_recorded_focus_holds_until_the_focus_changes() {
+        let mut r = FocusRecord::new();
+        r.set_watching(true);
+        assert_eq!(r.known(1), None, "nothing checked yet");
+        r.record(1, None);
+        assert_eq!(r.known(1), Some(None));
+        assert_eq!(r.known(2), None, "the focus changed since");
+        r.record(2, Some(WindowRef(7)));
+        assert_eq!(r.known(2), Some(Some(WindowRef(7))));
+    }
+
+    #[test]
+    fn an_older_check_never_replaces_a_newer_one() {
+        let mut r = FocusRecord::new();
+        r.set_watching(true);
+        r.record(5, Some(WindowRef(7)));
+        r.record(4, None); // started before the change to 5, finished after
+        assert_eq!(r.known(5), Some(Some(WindowRef(7))));
+        r.record(5, None); // the same change, checked again
+        assert_eq!(r.known(5), Some(None));
+    }
+}

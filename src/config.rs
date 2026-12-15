@@ -42,6 +42,27 @@ pub struct Config {
     pub keyboard: KeyboardConfig,
     /// Scroll mode feel (#54). Config-file only; hot-reloaded.
     pub scroll: ScrollConfig,
+    /// Experiments (#35): config-file only, not in Settings, and may
+    /// change or go away. Hot-reloaded.
+    pub experimental: ExperimentalConfig,
+}
+
+/// Experiments (`[experimental]`, #35). Hand-edited only; each one either
+/// becomes a real setting or is dropped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExperimentalConfig {
+    /// With a menu open in the app, label only the menu's items
+    /// (roadmap step 7b). Off: the element picker ignores open menus.
+    pub label_only_menu: bool,
+}
+
+impl Default for ExperimentalConfig {
+    fn default() -> Self {
+        Self {
+            label_only_menu: true,
+        }
+    }
 }
 
 /// Scroll mode tuning (`[scroll]`). Distances are in lines, converted
@@ -571,6 +592,14 @@ mod tests {
         }
         .motion();
         assert!(m.speed >= 1.0, "clamped");
+    }
+
+    #[test]
+    fn label_only_menu_is_on_unless_turned_off() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.experimental.label_only_menu);
+        let cfg: Config = toml::from_str("[experimental]\nlabel_only_menu = false\n").unwrap();
+        assert!(!cfg.experimental.label_only_menu);
     }
 
     #[test]

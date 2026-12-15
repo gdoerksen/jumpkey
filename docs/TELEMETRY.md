@@ -103,6 +103,7 @@ Milestones).
 | `modifier` | Modifier on the completing keystroke: `none`, `ctrl`, `shift` (element picker). |
 | `keystrokes`, `backspaces` | Characters typed and backspaces pressed in the overlay. |
 | `from_cache` | The search was served from the element cache. |
+| `menu_source` | Element picks whose labels were on an open menu's items (roadmap step 7b): `popup` (the menu is its own window: Win32, Chromium, XAML and WinUI menus) or `in_window` (drawn inside the app's window and found from the focus, as in VS Code). Absent otherwise. |
 | `search_queue_us` | How long the search waited for the worker (it runs one job at a time; a cancelled pick's search still finishes first). Element picker only, when the search finished. |
 | `reply_us` | How long the search's result waited for the main loop. |
 | `researches` | Times this pick searched again because the element picked was stale (gone, or moved with labels from the cache) when its action was about to run; 0 normally, at most 2. Each round adds a `search_job` and a `perform` span, and repeats the milestones from `enum_start` on. |
@@ -139,7 +140,11 @@ milestones. Attributes:
 |---|---|---|
 | `refresh_layout` | Checking the keyboard layout, rebuilding the alphabet if it changed. | `rebuilt` |
 | `capture_ctx` | Snapshot of foreground window, cursor, monitor. | |
-| `search_job` | The search on the worker thread (parent of `enumerate`). | `queue_us` |
+| `search_job` | The search on the worker thread (parent of `menu_probe`, `menu_in_window` and `enumerate`). | `queue_us` |
+| `menu_probe` | Looking for a menu open in the target's app in its own popup window, before the search (element picks with `label_only_menu` on). When it finds one, its items are the labels and there is no `enumerate`. `tries`: 2 when a Win32 menu was open but had no items yet, and it looked again after 60 ms. | `tries` |
+| `menu_windows` | Inside `menu_probe`: listing the target process's windows above it and searching the menu-like ones (floating popups) for menu items. | `candidates` |
+| `menu_in_window` | Looking for a menu drawn inside the window (VS Code), when `menu_probe` found no popup menu, before the search. If it finds one, its items are the labels and there is no `enumerate`. | |
+| `menu_focus` | Inside `menu_in_window`: deciding from the background focus watcher whether the keyboard focus is in a menu. `checked_now`: the focus had changed since the watcher last looked, so this pick asked the app (a few ms). | `checked_now` |
 | `enum_windows` | Listing top-level windows for the window picker (main thread). | |
 | `enumerate` | Finding the elements (all scopes). | `cache` (`miss`, `hit`, `hit_rejected` = only the pre-warm worker's entry was fresh, so the window was walked again; active-window scope only), `collected` |
 | `list_windows` | Listing and planning top-level windows (multi-window scopes). | `candidates`, `planned` |
@@ -188,7 +193,7 @@ hotkey → `shown` stays the time to the first labels.
 The telemetry layer keeps number and true/false fields, and string
 fields only from a short whitelist (`kind`, `scope`, `outcome`,
 `cancel_by`, `first_from`, `exit_by`, `modifier`, `cache`, `action`, `precheck`,
-`invoke_path`, `hotkey_source`, `process.executable.name`,
+`menu_source`, `invoke_path`, `hotkey_source`, `process.executable.name`,
 `milestone`, `part`), cut to 64 characters. Any other
 string field (a title, an element name) is dropped and counted in
 `dropped_fields`. Window handles are compared in memory

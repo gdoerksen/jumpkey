@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
         - In Chromium browsers only scroll areas exposed to accessibility tools get a number.
         - Pressing the hotkey while a menu is open can close the menu. Leaving scroll mode doesn't.
 
+- **Labels on open menus.** Pressing the element hotkey with a menu open labels only that menu's items, so you can pick a menu item with the keyboard. It works with classic Windows menus, browser and Electron menus, Windows Terminal and File Explorer menus, and menus drawn inside the app's window like VS Code's. Esc closes the labels and leaves the menu open. This is an experiment: `label_only_menu = false` in a new `[experimental]` section of `config.toml` turns it off.
+
 ### Changed
 
 - **Labels are sized for each monitor, and each monitor gets its own overlay.** With monitors at different display scaling, labels used to take the size of whichever monitor held the first label, so they came out too small or too large on the others, and the overlay was one window covering every monitor, cleared and redrawn whole on every key. Now each monitor with labels has its own overlay window, labels are sized for that monitor's scaling, and a key redraws only the monitors whose labels changed (a monitor left with nothing matching hides). The window picker's badges scale per monitor too.

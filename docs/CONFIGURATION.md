@@ -119,6 +119,9 @@ leader_color = ""
 
 [startup]
 launch_at_startup = false
+
+[experimental]           # not in Settings; may change or go away
+label_only_menu = true   # with a menu open, label only its items (see "Picking from an open menu" in USAGE.md)
 ```
 
 ## Scroll mode keys

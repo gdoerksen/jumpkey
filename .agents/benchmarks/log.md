@@ -14,6 +14,35 @@ metal, AC power, **Balanced** power plan. Monitors: 3440×1440 @ 96 dpi
 
 ---
 
+## 2026-12-14: labels on an open menu (roadmap step 7b, PR 1)
+
+A: PR 3 of step 7a (`target/ab/step7a-pr3.exe`, the code on `main`). B:
+`feat/step7b-menu-labels` (`target/ab/step7b-pr1.exe`). Release +
+telemetry, Balanced plan, everyday jumpkey closed. Final run
+`20261214-*-step7b-pr1-ab5` (`--preset baseline`, blocks of 5); check
+`*-step7b-pr1-final-check` (24 cases × 10, all 10/10).
+
+The menu check runs before every element search, so it has to be nearly
+free when no menu is open. Five A/B rounds got it there:
+
+| Version | Menu check, p50 / p95 | A/B mean p50 |
+|---|---|---|
+| 1: all windows above the target searched; focus asked before the search | 5.7 / 17.6 | +3.3 (B slower in 27 of 30 rows) |
+| 2: only floating popup windows; focus asked alongside the search, collected after | 0.8 / 1.8 + up to 5.8 waiting | +1.7 |
+| 3: focus from a background watcher, started on the first pick | 0.8 / 1.8 | +0.5 (first pick after start: p95 15 ms, once 1.2 s) |
+| 4: watcher started with jumpkey | 0.8 / 1.8 | +0.6, no row over the A/A floor |
+| 5: walk up from the target instead of `EnumWindows`; UIA objects built lazily | **0.29 / 0.89** | **+0.3** |
+
+- What cost what: UIA `GetFocusedElement` is 1.7–4 ms whatever the app;
+  `EnumWindows` copies the whole desktop's window list (~0.5 ms); a
+  browser keeps windows above its main one (Vivaldi's small non-popup
+  windows, a fresh Edge profile's bubble) that took ~9 ms to search.
+- **Final A/B:** no p50 row over the A/A floor (2.5 % or 4 ms); B faster
+  in 11 of 30 rows. Six rows over max(3 %, 2 ms), up to +3.3 ms, are
+  scattered with no pattern (Explorer `switch-then-press:2000` is
+  −5.2 ms). No timeouts. jumpkey CPU per press 28.5 vs 28.5; Esc →
+  hidden 1.67 vs 1.74.
+
 ## 2026-12-13: per-monitor overlays (roadmap step 7a, PR 2 and PR 3)
 
 A: `main` `d418129` (`target/ab/main-d418129.exe`). B: PR 3

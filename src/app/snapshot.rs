@@ -21,6 +21,8 @@ use std::sync::Arc;
 use crate::layout_order;
 use crate::model::{Element, ElementId};
 
+use super::source::MenuKind;
+
 /// Identifies one snapshot in logs and telemetry. Never used to look
 /// anything up: the pairing of elements and handles is by ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,6 +91,7 @@ pub struct Snapshot<H> {
     elements: Vec<Element>,
     handle: H,
     from_cache: bool,
+    menu: Option<MenuKind>,
 }
 
 impl<H: SlotTable> Snapshot<H> {
@@ -115,6 +118,7 @@ impl<H: SlotTable> Snapshot<H> {
             elements,
             handle,
             from_cache,
+            menu: None,
         }
     }
 }
@@ -145,6 +149,18 @@ impl<H> Snapshot<H> {
         self.from_cache
     }
 
+    /// The open menu these elements are the items of, if the search
+    /// found one (roadmap step 7b).
+    pub fn menu(&self) -> Option<MenuKind> {
+        self.menu
+    }
+
+    /// The same snapshot, marked as the items of an open menu.
+    pub fn in_menu(mut self, kind: MenuKind) -> Self {
+        self.menu = Some(kind);
+        self
+    }
+
     /// The backend's handle table.
     pub fn handle(&self) -> &H {
         &self.handle
@@ -165,6 +181,7 @@ impl<H> Snapshot<H> {
             elements: self.elements,
             handle: f(self.handle),
             from_cache: self.from_cache,
+            menu: self.menu,
         }
     }
 

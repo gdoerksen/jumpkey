@@ -47,6 +47,10 @@ pub struct SearchRequest {
     /// the picked element was gone or had moved, where the cache would
     /// hand back the same stale elements.
     pub fresh: bool,
+    /// Look for a menu open in the target's app first, and label only
+    /// that menu if there is one (roadmap step 7b, the experimental
+    /// `label_only_menu` setting). See [`super::menu`].
+    pub menus: bool,
 }
 
 /// What [`ElementSource::perform`] checks before acting: that the
@@ -222,6 +226,64 @@ pub trait ElementSource {
 
     /// Carry out `action` on the chosen element.
     fn perform(&self, chosen: &Chosen<Self::Handle>, action: &Action, check: PreCheck) -> Outcome;
+
+    /// Look for a menu open in the app of `ctx.target` in its own popup
+    /// window, and if there is one, its items (never from the cache: a
+    /// menu's items exist only while it is open). Asked before the
+    /// search, so it must be cheap when no menu is open. Backends
+    /// without menu support keep the default, which finds none.
+    fn find_open_menu(&mut self, ctx: &PickContext) -> anyhow::Result<MenuProbe<Self::Handle>> {
+        let _ = ctx;
+        Ok(MenuProbe::None)
+    }
+
+    /// The items of a menu drawn inside the target's window (VS Code's),
+    /// if one is open. Asked when [`Self::find_open_menu`] found no popup
+    /// menu, before the search, so it too must be cheap when no menu is
+    /// open (the Windows backend keeps track of the focus in the
+    /// background to answer that without asking the app).
+    fn find_in_window_menu(
+        &mut self,
+        ctx: &PickContext,
+    ) -> anyhow::Result<Option<Snapshot<Self::Handle>>> {
+        let _ = ctx;
+        Ok(None)
+    }
+}
+
+/// Where an open menu was found (telemetry `menu_source`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKind {
+    /// Its own top-level popup window: Win32 (`#32768`), Chromium,
+    /// XAML and WinUI menus.
+    Popup,
+    /// Drawn inside the app's window, reached from the focused element
+    /// (VS Code's menus).
+    InWindow,
+}
+
+impl MenuKind {
+    /// Whitelist-friendly telemetry string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Popup => "popup",
+            Self::InWindow => "in_window",
+        }
+    }
+}
+
+/// What [`ElementSource::find_open_menu`] found.
+#[derive(Debug)]
+pub enum MenuProbe<H> {
+    /// No menu is open.
+    None,
+    /// A menu is open, but its items couldn't be read yet (a Win32 menu
+    /// the first time it opens can take a moment to fill in). Worth
+    /// asking again shortly.
+    Empty,
+    /// An open menu and its items; the snapshot is tagged with `kind`
+    /// (see [`Snapshot::menu`]).
+    Found(Snapshot<H>),
 }
 
 #[cfg(test)]
@@ -289,6 +351,7 @@ mod tests {
                 ..PickContext::default()
             },
             fresh: false,
+            menus: false,
         }
     }
 

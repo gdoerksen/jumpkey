@@ -15,6 +15,8 @@
 //! - [`layout`]: where each label's badge goes, monitor by monitor.
 //! - [`pick`]: the label matcher the overlay runs on each key.
 //! - [`keys`]: which keys a pick takes from the keyboard hook.
+//! - [`menu`]: whether a pick labels only an open menu (roadmap step
+//!   7b), and which windows may be one.
 //! - [`machine`]: the pick flow as a state machine. It turns hotkeys,
 //!   input and worker replies into effects for the shell, and never
 //!   blocks.
@@ -34,6 +36,7 @@ pub mod hints;
 pub mod keys;
 pub mod layout;
 pub mod machine;
+pub mod menu;
 pub mod pick;
 #[cfg(test)]
 mod regression;
@@ -50,7 +53,7 @@ pub use machine::{
 pub use pick::{PickKey, PickSession, PickStep};
 pub use snapshot::{id_for_slot, number_slots, slot_of, Chosen, SlotTable, Snapshot, SnapshotId};
 pub use source::{
-    ActionPath, ElementSource, Outcome, PickContext, PreCheck, SearchRequest, StaleReason,
-    WindowRef,
+    ActionPath, ElementSource, MenuKind, MenuProbe, Outcome, PickContext, PreCheck, SearchRequest,
+    StaleReason, WindowRef,
 };
 pub use worker::{serve, Job, JobTiming, Reply};
