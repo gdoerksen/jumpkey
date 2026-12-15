@@ -222,6 +222,7 @@ impl InputThread {
             phase: Arc::clone(&phase),
             posted: Arc::clone(&posted),
             taken: Arc::clone(&taken),
+            hotkey_pressed: cfg.hotkey_pressed,
         };
         let (done_tx, done_rx) = mpsc::channel();
         if !self.link.send(Request::EnterPick {
@@ -750,6 +751,7 @@ mod tests {
             main_thread_id: cfg().main_thread_id,
             wake_message: cfg().wake_message,
             foreground: HWND::default(),
+            hotkey_pressed: true,
         };
         let p = match t.enter_pick(cfg) {
             Ok(p) => p,
