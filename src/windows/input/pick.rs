@@ -54,6 +54,14 @@ pub struct PickConfig {
     /// The window in front when the pick started: another top-level
     /// window coming to the front cancels the pick.
     pub foreground: HWND,
+    /// The pick starts from a hotkey just pressed, so a hotkey's key that
+    /// reads as down is that press: its repeats and release are taken.
+    /// False for a later search of the same pick (a menu step, a
+    /// re-search): the hook took the hotkey key's release then, and
+    /// Windows, which never saw it, still reads the key as down; taking
+    /// it as held would keep the hook in until the key's next press, and
+    /// take that press (the next hotkey).
+    pub hotkey_pressed: bool,
 }
 
 /// What the hook tells the main thread.
@@ -138,6 +146,7 @@ pub(super) struct Setup {
     pub(super) phase: Arc<AtomicU8>,
     pub(super) posted: Arc<AtomicU64>,
     pub(super) taken: Arc<AtomicU64>,
+    pub(super) hotkey_pressed: bool,
 }
 
 impl Setup {
@@ -165,14 +174,16 @@ impl Setup {
         // A hotkey's own key, if still down: its repeats and release are
         // taken instead of closing the pick or reaching the app.
         let chords = self.chords;
-        for chord in [
+        let hotkeys = [
             chords.pick_element,
             chords.pick_window,
             chords.scroll,
             chords.open_settings,
-        ]
-        .into_iter()
-        .flatten()
+        ];
+        for chord in hotkeys
+            .into_iter()
+            .flatten()
+            .filter(|_| self.hotkey_pressed)
         {
             if is_key_down(chord.key) {
                 tracker.track(chord.key, true);
