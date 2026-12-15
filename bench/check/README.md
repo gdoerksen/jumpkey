@@ -4,8 +4,11 @@ Live checks of picking from the outside (roadmap step 6). Each case runs
 `--repeat` times; it passes only if every repetition passes. The page
 cases use `bench/fixtures/check.html`, which writes its state into its
 own title: the last action (`click`, `dbl`, `ctx` and the element id),
-an action counter, and counters of keys and Esc presses that reached the
-page. The harness reads only that page's title.
+an action counter, counters of keys and Esc presses that reached the
+page, and a counter of key releases that reached it without their press
+(`ups`: a release that leaked after jumpkey took the press; F-keys, the
+bench's hotkeys, don't count). Every case that checks for leaked keys
+also checks `ups`. The harness reads only that page's title.
 
 | Case | What it does | Passes when |
 |---|---|---|

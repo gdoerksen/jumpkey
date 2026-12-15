@@ -54,14 +54,6 @@ pub struct PickConfig {
     /// The window in front when the pick started: another top-level
     /// window coming to the front cancels the pick.
     pub foreground: HWND,
-    /// The pick starts from a hotkey just pressed, so a hotkey's key that
-    /// reads as down is that press: its repeats and release are taken.
-    /// False for a later search of the same pick (a menu step, a
-    /// re-search): the hook took the hotkey key's release then, and
-    /// Windows, which never saw it, still reads the key as down; taking
-    /// it as held would keep the hook in until the key's next press, and
-    /// take that press (the next hotkey).
-    pub hotkey_pressed: bool,
 }
 
 /// What the hook tells the main thread.
@@ -146,7 +138,6 @@ pub(super) struct Setup {
     pub(super) phase: Arc<AtomicU8>,
     pub(super) posted: Arc<AtomicU64>,
     pub(super) taken: Arc<AtomicU64>,
-    pub(super) hotkey_pressed: bool,
 }
 
 impl Setup {
@@ -154,9 +145,12 @@ impl Setup {
     /// hooks are in and before the thread pumps again (see
     /// `scroll::Setup::into_state`).
     ///
-    /// `carried`: keys the previous pick took that may still be down
-    /// (the label key, when a stale element's re-search starts a few ms
-    /// after it was typed); those still down stay taken.
+    /// `carried`: keys whose press the previous pick took and whose
+    /// release it hasn't seen (the label key, when a menu step or a stale
+    /// element's re-search starts a few ms after it was typed): their
+    /// repeats and release stay taken. The real key state can't tell
+    /// whether they're down (Windows never saw their press), so they're
+    /// taken as down.
     pub(super) fn into_state(self, carried: &[Key]) -> PickState {
         let held = held_mods();
         let mut tracker = KeyTracker::new();
@@ -171,8 +165,10 @@ impl Setup {
                 tracker.track(Key::Named(key), true);
             }
         }
-        // A hotkey's own key, if still down: its repeats and release are
-        // taken instead of closing the pick or reaching the app.
+        // A hotkey's own key, if still down: its repeats are taken
+        // instead of firing the hotkey again; its release passes (see
+        // `PickFilter::seed_held_key`), so the key never reads as stuck
+        // down and a later search of the same pick can trust this check.
         let chords = self.chords;
         let hotkeys = [
             chords.pick_element,
@@ -180,21 +176,15 @@ impl Setup {
             chords.scroll,
             chords.open_settings,
         ];
-        for chord in hotkeys
-            .into_iter()
-            .flatten()
-            .filter(|_| self.hotkey_pressed)
-        {
+        for chord in hotkeys.into_iter().flatten() {
             if is_key_down(chord.key) {
                 tracker.track(chord.key, true);
                 filter.seed_held_key(chord.key);
             }
         }
         for &key in carried {
-            if is_key_down(key) {
-                tracker.track(key, true);
-                filter.seed_held_key(key);
-            }
+            tracker.track(key, true);
+            filter.seed_taken_key(key);
         }
         PickState {
             filter,
@@ -298,15 +288,7 @@ impl PickState {
         let (key, down) = key_from_ll(info);
         // Releases the hook missed (see `PickFilter::reconcile`). The real
         // key state shows the moment before this event.
-        let missed: Vec<Key> = self
-            .tracker
-            .held_keys()
-            .filter(|&k| !really_down(k))
-            .collect();
-        for k in missed {
-            self.tracker.track(k, false);
-        }
-        self.filter.reconcile(really_down);
+        self.filter.reconcile(&mut self.tracker, really_down);
         let ev = self.tracker.track(key, down);
         let (verdict, emit) = self.filter.on_key(ev, self.phase());
         match emit {

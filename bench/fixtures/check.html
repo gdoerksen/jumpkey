@@ -58,9 +58,9 @@
   <div id="stage"><button id="mover">mover</button></div>
 </div>
 <script>
-  const st = { last: 'none', n: 0, keys: 0, esc: 0, scroll: 0, pos: 'A', menu: 'closed' };
+  const st = { last: 'none', n: 0, keys: 0, esc: 0, ups: 0, scroll: 0, pos: 'A', menu: 'closed' };
   function show() {
-    document.title = `chk|last=${st.last}|n=${st.n}|keys=${st.keys}|esc=${st.esc}` +
+    document.title = `chk|last=${st.last}|n=${st.n}|keys=${st.keys}|esc=${st.esc}|ups=${st.ups}` +
       `|scroll=${st.scroll}|pos=${st.pos}|menu=${st.menu}`;
   }
   function rec(kind, id) { st.last = kind + ':' + id; st.n++; show(); }
@@ -80,8 +80,19 @@
   }
   document.getElementById('pad').addEventListener('click', () => rec('click', 'pad'));
   wire(document.getElementById('mover'), 'mover');
+  // Key-ups without their key-down (`ups`): a release that leaked past
+  // jumpkey after it took the press. Not modifiers, and not F-keys: the
+  // bench's hotkeys are F-keys, whose press RegisterHotKey takes and
+  // whose release reaches the page by design.
+  const down = new Set();
+  const MODS = ['Control', 'Shift', 'Alt', 'Meta'];
+  document.addEventListener('keyup', e => {
+    if (MODS.includes(e.key) || /^F\d+$/.test(e.key)) return;
+    if (!down.delete(e.code)) { st.ups++; show(); }
+  }, true);
   document.addEventListener('keydown', e => {
-    if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return;
+    if (MODS.includes(e.key)) return;
+    down.add(e.code);
     if (e.key === 'm' || e.key === 'n') {
       e.preventDefault();
       if (e.key === 'm') flip(); else setTimeout(flip, 400);

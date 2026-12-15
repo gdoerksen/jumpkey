@@ -617,7 +617,6 @@ impl Shell {
         // A re-search (the picked element was stale) or a menu step
         // continues its pick's trace; a new pick takes the one
         // `command_for` began.
-        let new_pick = !self.traces.contains_key(&req.id);
         let trace = self.traces.entry(req.id).or_insert_with(|| {
             self.pending_trace.take().unwrap_or_else(|| {
                 let name = match req.kind {
@@ -673,7 +672,6 @@ impl Shell {
             main_thread_id: unsafe { GetCurrentThreadId() },
             wake_message: WM_USER_INPUT,
             foreground: target,
-            hotkey_pressed: new_pick,
         }) {
             Ok(hook) => {
                 trace.hook_installed(hook.install_us());
