@@ -23,7 +23,7 @@
 
 use std::collections::HashSet;
 
-use crate::input::{Chord, Key, KeyEvent, Mods, NamedKey};
+use crate::input::{Chord, Key, KeyEvent, KeyTracker, Mods, NamedKey};
 use crate::keyboard::{PhysKey, Row};
 use crate::keymap::{ScrollAction, ScrollKeymap, SCROLL_KEY_G};
 use crate::model::Bounds;
@@ -203,6 +203,14 @@ fn digit_index(key: Key) -> Option<usize> {
     }
 }
 
+fn taken_if(taken: bool) -> Verdict {
+    if taken {
+        Verdict::Swallow
+    } else {
+        Verdict::Pass
+    }
+}
+
 /// Key decisions for one scroll mode session. Lives on the input thread.
 #[derive(Debug, Clone)]
 pub struct ScrollMode {
@@ -218,6 +226,10 @@ pub struct ScrollMode {
     /// Keys whose press was swallowed: their repeats and release are
     /// swallowed too.
     swallowed: HashSet<Key>,
+    /// Keys already down when the session started whose press reached
+    /// Windows (the hotkey's own key): their repeats are swallowed, their
+    /// release passes, so Windows doesn't keep reading the key as down.
+    held_before: HashSet<Key>,
     /// An Alt press seen in this session with nothing after it yet.
     alt_alone: bool,
     /// Ctrl / Alt / Meta held since before the session (the hotkey's own
@@ -241,6 +253,7 @@ impl ScrollMode {
             pending_g: false,
             unused_streak: 0,
             swallowed: HashSet::new(),
+            held_before: HashSet::new(),
             alt_alone: false,
             stale: Mods {
                 shift: false,
@@ -252,12 +265,66 @@ impl ScrollMode {
     }
 
     /// `key` was already held when the session started (the hotkey's own
-    /// key): its auto-repeats and release are swallowed, so holding the
-    /// hotkey a little long doesn't toggle the mode straight off. The
-    /// caller also feeds it to its `KeyTracker` as a press, so repeats are
-    /// flagged.
+    /// key, whose press Windows saw): its auto-repeats are swallowed, so
+    /// holding the hotkey a little long doesn't toggle the mode straight
+    /// off. Its release passes: Windows saw the press, and taking the
+    /// release would leave the key reading as down until its next press.
+    /// The caller also feeds it to its `KeyTracker` as a press, so repeats
+    /// are flagged.
     pub fn seed_held_key(&mut self, key: Key) {
+        self.held_before.insert(key);
+    }
+
+    /// `key`'s press was swallowed by the mode before this one (a pick
+    /// whose label key is still down), and its release hasn't come yet:
+    /// its repeats and release stay swallowed. Seeded whatever the real
+    /// key state says, which reads a key whose press was swallowed as up.
+    /// The caller also feeds it to its `KeyTracker` as a press.
+    pub fn seed_taken_key(&mut self, key: Key) {
+        self.held_before.remove(&key);
         self.swallowed.insert(key);
+    }
+
+    /// The keys whose press was swallowed and whose release hasn't come
+    /// yet. A mode that starts while this one drains seeds them, so their
+    /// repeats and releases stay swallowed.
+    pub fn taken_keys(&self) -> Vec<Key> {
+        self.swallowed.iter().copied().collect()
+    }
+
+    /// True while a key whose repeats the mode swallows is still down:
+    /// after the mode ends, the input thread keeps its hook until they're
+    /// all up, so their releases don't reach the app.
+    pub fn holding(&self) -> bool {
+        !self.swallowed.is_empty() || !self.held_before.is_empty()
+    }
+
+    /// The session is over from the main thread's side (its handle was
+    /// dropped): like [`Self::exit`], but with nobody left to tell. Only
+    /// repeats and releases of keys already taken are taken from now on.
+    pub fn end(&mut self) {
+        self.exited = true;
+        self.alt_alone = false;
+    }
+
+    /// Forget a release of a [`Self::seed_held_key`] key that the hook
+    /// can't have seen (it was on its way when the hook went in), once
+    /// `is_down` (the real key state) says the key is up, so its next
+    /// press toggles the mode instead of looking like a repeat. Call
+    /// before each event: the real state is then right for every key but
+    /// the event's own. Keys whose press was swallowed are left alone
+    /// (Windows never saw them go down, so they always read as up).
+    pub fn reconcile(&mut self, tracker: &mut KeyTracker, is_down: impl Fn(Key) -> bool) {
+        let missed: Vec<Key> = self
+            .held_before
+            .iter()
+            .copied()
+            .filter(|&k| !is_down(k))
+            .collect();
+        for k in missed {
+            self.held_before.remove(&k);
+            tracker.track(k, false);
+        }
     }
 
     /// The known areas.
@@ -297,8 +364,11 @@ impl ScrollMode {
     pub fn on_key(&mut self, ev: KeyEvent) -> (Verdict, Vec<Effect>) {
         if self.exited {
             let verdict = match (ev.down, ev.repeat) {
-                (false, _) if self.swallowed.remove(&ev.key) => Verdict::Swallow,
-                (true, true) if self.swallowed.contains(&ev.key) => Verdict::Swallow,
+                (false, _) => {
+                    self.held_before.remove(&ev.key);
+                    taken_if(self.swallowed.remove(&ev.key))
+                }
+                (true, true) => taken_if(self.repeat_taken(ev.key)),
                 _ => Verdict::Pass,
             };
             return (verdict, Vec::new());
@@ -319,22 +389,16 @@ impl ScrollMode {
                     });
                 }
             }
-            let verdict = if self.swallowed.remove(&ev.key) {
-                Verdict::Swallow
-            } else {
-                Verdict::Pass
-            };
-            return (verdict, fx);
+            // The hotkey's key: Windows saw its press, so it sees the
+            // release too.
+            self.held_before.remove(&ev.key);
+            return (taken_if(self.swallowed.remove(&ev.key)), fx);
         }
         if ev.repeat {
             // Auto-repeat: Motion has its own clock, so repeats only need
-            // the same verdict as the first press.
-            let verdict = if self.swallowed.contains(&ev.key) {
-                Verdict::Swallow
-            } else {
-                Verdict::Pass
-            };
-            return (verdict, Vec::new());
+            // the same verdict as the first press. The hotkey's key
+            // repeats silently.
+            return (taken_if(self.repeat_taken(ev.key)), Vec::new());
         }
 
         let (verdict, fx) = self.on_press(ev);
@@ -342,6 +406,12 @@ impl ScrollMode {
             self.swallowed.insert(ev.key);
         }
         (verdict, fx)
+    }
+
+    /// A repeat of `key` is swallowed: its press was, or it's the
+    /// hotkey's key held since before the session.
+    fn repeat_taken(&self, key: Key) -> bool {
+        self.swallowed.contains(&key) || self.held_before.contains(&key)
     }
 
     fn dir_of(&self, key: Key) -> Option<Dir> {
@@ -1352,11 +1422,53 @@ mod tests {
             let (v, fx) = m.on_key(t.track(KEY_J, true)); // auto-repeat
             assert_eq!((v, fx), (Verdict::Swallow, vec![]));
         }
-        assert_eq!(m.on_key(t.track(KEY_J, false)), (Verdict::Swallow, vec![]));
+        assert_eq!(
+            m.on_key(t.track(KEY_J, false)),
+            (Verdict::Pass, vec![]),
+            "Windows saw the press, so it gets the release"
+        );
         assert!(!m.has_exited());
         // Pressing the hotkey again after letting go of J does toggle off.
         let (_, fx) = m.on_key(t.track(KEY_J, true));
         assert_eq!(fx, vec![Effect::Exit(ExitReason::Hotkey)]);
+    }
+
+    #[test]
+    fn the_hotkeys_key_released_after_exit_still_passes_and_repeats_are_taken() {
+        let (mut m, mut t) = entry_rig(true);
+        m.exit(ExitReason::Click);
+        assert_eq!(m.on_key(t.track(KEY_J, true)).0, Verdict::Swallow, "repeat");
+        assert_eq!(m.on_key(t.track(KEY_J, false)).0, Verdict::Pass);
+    }
+
+    #[test]
+    fn a_missed_hotkey_key_release_is_forgotten_once_the_key_is_really_up() {
+        // J was seeded as held, but its release went by before the hook
+        // saw it: the next J is the hotkey again, not a repeat.
+        let (mut m, mut t) = entry_rig(true);
+        m.reconcile(&mut t, |k| k != KEY_J);
+        assert!(!t.is_held(KEY_J));
+        assert!(t.is_held(CTRL), "keys not seeded as held are left alone");
+        let (_, fx) = m.on_key(t.track(KEY_J, true));
+        assert_eq!(fx, vec![Effect::Exit(ExitReason::Hotkey)]);
+    }
+
+    #[test]
+    fn reconcile_keeps_keys_whose_press_was_swallowed() {
+        // A swallowed press never reads as down: that's no missed release.
+        let mut r = Rig::new();
+        r.ev(KEY_X, true);
+        r.mode.reconcile(&mut r.t, |_| false);
+        assert!(r.t.is_held(KEY_X));
+        assert_eq!(r.ev(KEY_X, true), (Verdict::Swallow, vec![]), "repeat");
+        assert_eq!(r.ev(KEY_X, false).0, Verdict::Swallow);
+    }
+
+    #[test]
+    fn reconcile_keeps_the_hotkeys_key_while_really_down() {
+        let (mut m, mut t) = entry_rig(true);
+        m.reconcile(&mut t, |_| true);
+        assert_eq!(m.on_key(t.track(KEY_J, true)), (Verdict::Swallow, vec![]));
     }
 
     #[test]
@@ -1410,6 +1522,57 @@ mod tests {
             fx,
             vec![Effect::Exit(ExitReason::Settings), Effect::OpenSettings]
         );
+    }
+
+    #[test]
+    fn holding_lasts_until_every_taken_key_is_up() {
+        let mut r = Rig::new();
+        r.ev(KEY_J, true);
+        r.ev(ESC, true);
+        assert!(r.mode.has_exited());
+        assert!(r.mode.holding());
+        r.ev(ESC, false);
+        assert!(r.mode.holding(), "j still down");
+        r.ev(KEY_J, false);
+        assert!(!r.mode.holding());
+    }
+
+    #[test]
+    fn the_hotkeys_key_holds_the_hook_after_the_mode_ends() {
+        // Its repeats would fire the hotkey again once the hook is gone.
+        let (mut m, mut t) = entry_rig(true);
+        m.end();
+        assert!(m.holding());
+        assert!(
+            m.taken_keys().is_empty(),
+            "not carried: the next mode reads it"
+        );
+        assert_eq!(m.on_key(t.track(KEY_J, true)).0, Verdict::Swallow);
+        assert_eq!(m.on_key(t.track(KEY_J, false)).0, Verdict::Pass);
+        assert!(!m.holding());
+    }
+
+    #[test]
+    fn end_takes_nothing_new() {
+        let mut r = Rig::new();
+        r.mode.end();
+        assert!(!r.mode.holding());
+        assert_eq!(r.tap(KEY_X), (Verdict::Pass, vec![], Verdict::Pass));
+        assert_eq!(r.tap(ESC), (Verdict::Pass, vec![], Verdict::Pass));
+    }
+
+    #[test]
+    fn keys_carried_from_a_pick_stay_taken() {
+        // A pick took `f`'s press; scroll mode starts before its release.
+        let mut r = Rig::new();
+        let f = phys(Row::Home, 3);
+        r.t.track(f, true);
+        r.mode.seed_taken_key(f);
+        r.mode.reconcile(&mut r.t, |_| false);
+        assert!(r.mode.holding());
+        assert_eq!(r.ev(f, true), (Verdict::Swallow, vec![]), "repeat");
+        assert_eq!(r.ev(f, false), (Verdict::Swallow, vec![]));
+        assert!(!r.mode.holding());
     }
 
     #[test]

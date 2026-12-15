@@ -15,9 +15,10 @@
 //!   mode's state lives on this thread, so its verdicts never wait for
 //!   the main thread. Entering returns once the hooks are in, so no key
 //!   typed after it returns is missed; leaving (dropping the mode's
-//!   handle) returns once they're out, except that a pick keeps them
+//!   handle) returns once they're out, except that a mode keeps them
 //!   until the keys it took are released (at most [`DRAIN_MS`]), so the
-//!   app never sees a release without its press.
+//!   app never sees a release without its press. A mode that starts
+//!   meanwhile takes those keys over.
 //!
 //! Each mode gets a number; a command for a mode that has already ended
 //! is ignored. Events carrying [`JUMPKEY_INPUT_TAG`] are jumpkey's own
@@ -61,7 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, KillTimer, SetTimer, GA_ROOT, LLKHF_EXTENDED, WM_TIMER,
 };
 
-use crate::input::Mods;
+use crate::input::{Key, Mods};
 use crate::scroll::ExitReason;
 use crate::windows::JUMPKEY_INPUT_TAG;
 use pick::{PickConfig, PickHook, PickState};
@@ -222,7 +223,6 @@ impl InputThread {
             phase: Arc::clone(&phase),
             posted: Arc::clone(&posted),
             taken: Arc::clone(&taken),
-            hotkey_pressed: cfg.hotkey_pressed,
         };
         let (done_tx, done_rx) = mpsc::channel();
         if !self.link.send(Request::EnterPick {
@@ -270,6 +270,32 @@ impl Mode {
         match self {
             Mode::Scroll(s) => s.exit(ExitReason::Lock),
             Mode::Pick(p) => p.on_lock(),
+        }
+    }
+
+    /// The mode is over. Returns whether the hooks can go now (no key
+    /// whose release it takes is still down).
+    fn end(&mut self) -> bool {
+        match self {
+            Mode::Scroll(s) => s.end(),
+            Mode::Pick(p) => p.end(),
+        }
+    }
+
+    /// True once ended and every key it took is up.
+    fn drained(&self) -> bool {
+        match self {
+            Mode::Scroll(s) => s.drained(),
+            Mode::Pick(p) => p.drained(),
+        }
+    }
+
+    /// Keys whose press the mode took and whose release hasn't come yet:
+    /// a mode that starts while this one drains takes them over.
+    fn taken_keys(&self) -> Vec<Key> {
+        match self {
+            Mode::Scroll(s) => s.taken_keys(),
+            Mode::Pick(p) => p.taken_keys(),
         }
     }
 }
@@ -323,10 +349,10 @@ fn thread_main(requests: Receiver<Request>, ready: Sender<u32>) {
                         }
                         continue;
                     }
-                    // An ended pick's keys are all up, or it waited long
+                    // An ended mode's keys are all up, or it waited long
                     // enough.
                     WM_INPUT_DRAINED => {
-                        if with_mode(|m| matches!(m, Mode::Pick(p) if p.drained())) == Some(true) {
+                        if with_mode(|m| m.drained()) == Some(true) {
                             leave_mode();
                         }
                         continue;
@@ -352,18 +378,15 @@ fn thread_main(requests: Receiver<Request>, ready: Sender<u32>) {
 
 fn handle(req: Request) {
     match req {
+        // A mode still draining (its keys not all up) hands over the keys
+        // it took, so the new mode keeps taking their repeats and
+        // releases instead of passing them to the app.
         Request::EnterScroll { mode, setup, done } => {
-            let _ = done.send(enter(mode, || Mode::Scroll(setup.into_state())));
+            let carried = with_mode(|m| m.taken_keys()).unwrap_or_default();
+            let _ = done.send(enter(mode, || Mode::Scroll(setup.into_state(&carried))));
         }
         Request::EnterPick { mode, setup, done } => {
-            // A pick still draining (its keys not all up) hands over the
-            // keys it took, so the new pick keeps taking their repeats
-            // and releases instead of passing them to the app.
-            let carried = with_mode(|m| match m {
-                Mode::Pick(p) => p.taken_keys(),
-                Mode::Scroll(_) => Vec::new(),
-            })
-            .unwrap_or_default();
+            let carried = with_mode(|m| m.taken_keys()).unwrap_or_default();
             let _ = done.send(enter(mode, || Mode::Pick(setup.into_state(&carried))));
         }
         Request::Scroll { mode, cmd } => {
@@ -377,12 +400,8 @@ fn handle(req: Request) {
         }
         Request::Leave { mode, done } => {
             if current_mode() == Some(mode) {
-                // A pick waits for the keys it took to come up.
-                let wait = with_mode(|m| match m {
-                    Mode::Pick(p) => !p.end(),
-                    Mode::Scroll(_) => false,
-                })
-                .unwrap_or(false);
+                // A mode waits for the keys it took to come up.
+                let wait = with_mode(|m| !m.end()).unwrap_or(false);
                 if wait {
                     // SAFETY: a thread timer on this thread.
                     let id = unsafe { SetTimer(HWND::default(), 0, DRAIN_MS, None) };
@@ -564,13 +583,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if info.dwExtraInfo != JUMPKEY_INPUT_TAG {
-            let (swallow, drained) = with_mode(|m| match m {
-                Mode::Scroll(s) => (s.on_key(info), false),
-                Mode::Pick(p) => {
-                    let ended = p.drained();
-                    let swallow = p.on_key(info);
-                    (swallow, !ended && p.drained())
-                }
+            let (swallow, drained) = with_mode(|m| {
+                let ended = m.drained();
+                let swallow = match m {
+                    Mode::Scroll(s) => s.on_key(info),
+                    Mode::Pick(p) => p.on_key(info),
+                };
+                (swallow, !ended && m.drained())
             })
             .unwrap_or((false, false));
             if drained {
@@ -751,7 +770,6 @@ mod tests {
             main_thread_id: cfg().main_thread_id,
             wake_message: cfg().wake_message,
             foreground: HWND::default(),
-            hotkey_pressed: true,
         };
         let p = match t.enter_pick(cfg) {
             Ok(p) => p,

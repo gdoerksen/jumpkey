@@ -16,7 +16,12 @@
 //!   open a menu bar.
 //! - **Releases and repeats** of a key whose press was taken are taken
 //!   too, also after [`PickFilter::exit`], so the app never sees half a
-//!   key.
+//!   key. Windows never saw such a key go down (`GetAsyncKeyState` reads
+//!   it as up), so only the hook's own events say when it comes up.
+//! - **The hotkey's own key**, down when the pick starts: its repeats
+//!   are taken (they'd fire the hotkey again), its release reaches the
+//!   app. Windows saw its press, so taking the release would leave it
+//!   reading as down until the key's next press.
 //! - **Modifiers held from the hotkey** are stale until released: they
 //!   neither block a label nor count as Ctrl / Shift on it.
 //!
@@ -25,7 +30,7 @@
 
 use std::collections::HashSet;
 
-use crate::input::{Key, KeyEvent, Mods, NamedKey};
+use crate::input::{Key, KeyEvent, KeyTracker, Mods, NamedKey};
 use crate::scroll::{Chords, Verdict};
 
 use super::PickModifier;
@@ -70,7 +75,13 @@ pub enum Emit {
 pub struct PickFilter {
     chords: Chords,
     /// Keys whose press was taken: their repeats and release are too.
+    /// Windows never saw them go down, so the real key state can't say
+    /// when they come up: only the hook's own events do.
     swallowed: HashSet<Key>,
+    /// Keys already down when the pick started whose press reached
+    /// Windows (the hotkey's own key): their repeats are taken, their
+    /// release passes. The real key state is right for them.
+    held_before: HashSet<Key>,
     /// Modifiers held when the pick started (from the hotkey), until
     /// released.
     stale: Mods,
@@ -87,17 +98,32 @@ impl PickFilter {
         Self {
             chords,
             swallowed: HashSet::new(),
+            held_before: HashSet::new(),
             stale: held,
             alt_alone: false,
             exited: false,
         }
     }
 
-    /// `key` was already down when the pick started (the hotkey's own
-    /// key): its repeats and release are taken, so holding the hotkey a
-    /// little long doesn't close the pick again or leak a release. The
-    /// caller also feeds it to its key tracker as a press.
+    /// `key` was already down when the pick started, and Windows saw
+    /// its press (the hotkey's own key: the real key state reads it as
+    /// down). Its repeats are taken, so holding the hotkey a little long
+    /// doesn't fire it again; its release reaches the app, so Windows
+    /// doesn't keep reading the key as down. The caller also feeds it to
+    /// its key tracker as a press.
     pub fn seed_held_key(&mut self, key: Key) {
+        if !self.swallowed.contains(&key) {
+            self.held_before.insert(key);
+        }
+    }
+
+    /// `key`'s press was taken by the previous pick, whose release hasn't
+    /// come yet ([`Self::taken_keys`]): its repeats and release stay
+    /// taken. Seeded whatever the real key state says, which reads a key
+    /// whose press was taken as up. The caller also feeds it to its key
+    /// tracker as a press.
+    pub fn seed_taken_key(&mut self, key: Key) {
+        self.held_before.remove(&key);
         self.swallowed.insert(key);
     }
 
@@ -108,8 +134,10 @@ impl PickFilter {
         self.alt_alone = false;
     }
 
-    /// Forget what the hook can't have seen: a modifier from the hotkey,
-    /// or a taken key, that `is_down` (the real key state) says is up.
+    /// Forget releases the hook can't have seen: of a modifier from the
+    /// hotkey, of the hotkey's key, or of any key in `tracker` whose
+    /// press reached Windows, when `is_down` (the real key state) says
+    /// it's up.
     ///
     /// A release that was already on its way through other programs'
     /// hooks when the hook was installed never reaches it, while the
@@ -118,7 +146,11 @@ impl PickFilter {
     /// event's own, so calling this then catches such releases: the
     /// hotkey's Shift no longer blocks a Shift pressed later, and its key
     /// no longer makes the next real press look like a repeat.
-    pub fn reconcile(&mut self, is_down: impl Fn(Key) -> bool) {
+    ///
+    /// Keys whose press was taken are left alone: Windows never saw them
+    /// go down, so the real state reads them as up all along, and
+    /// dropping them would let their release reach the app.
+    pub fn reconcile(&mut self, tracker: &mut KeyTracker, is_down: impl Fn(Key) -> bool) {
         for (stale, key) in [
             (&mut self.stale.shift, NamedKey::Shift),
             (&mut self.stale.ctrl, NamedKey::Ctrl),
@@ -129,18 +161,27 @@ impl PickFilter {
                 *stale = false;
             }
         }
-        self.swallowed.retain(|&k| is_down(k));
+        self.held_before.retain(|&k| is_down(k));
+        let missed: Vec<Key> = tracker
+            .held_keys()
+            .filter(|k| !self.swallowed.contains(k) && !is_down(*k))
+            .collect();
+        for k in missed {
+            tracker.track(k, false);
+        }
     }
 
-    /// True while a key whose press was taken is still down (the input
-    /// thread keeps its hook until they're all up).
+    /// True while a key whose repeats the pick takes is still down (the
+    /// input thread keeps its hook until they're all up).
     pub fn holding(&self) -> bool {
-        !self.swallowed.is_empty()
+        !self.swallowed.is_empty() || !self.held_before.is_empty()
     }
 
     /// The keys whose press was taken and whose release hasn't come yet.
-    /// A pick that starts while this one drains seeds them, so their
-    /// repeats and releases stay taken.
+    /// A pick that starts while this one drains seeds them
+    /// ([`Self::seed_taken_key`]), so their repeats and releases stay
+    /// taken. The hotkey's key isn't among them: the next pick finds it
+    /// by the real key state.
     pub fn taken_keys(&self) -> Vec<Key> {
         self.swallowed.iter().copied().collect()
     }
@@ -152,14 +193,19 @@ impl PickFilter {
         }
         self.alt_alone = false;
         if !ev.down {
+            // The hotkey's key: Windows saw its press, so it sees the
+            // release too.
+            self.held_before.remove(&ev.key);
             return (taken_if(self.swallowed.remove(&ev.key)), None);
         }
         if ev.repeat || self.exited {
             // A repeat types again only if its press was taken (labels
-            // accept repeats); one whose press reached the app keeps
-            // reaching it, and nothing new is taken after exit.
-            let taken = self.swallowed.contains(&ev.key);
-            let emit = (taken && !self.exited && phase == Phase::Picking)
+            // accept repeats); the hotkey's key repeats silently; one
+            // whose press reached the app keeps reaching it, and nothing
+            // new is taken after exit.
+            let typed = self.swallowed.contains(&ev.key);
+            let taken = typed || self.held_before.contains(&ev.key);
+            let emit = (typed && !self.exited && phase == Phase::Picking)
                 .then(|| Emit::Key(self.modifier(ev.mods)));
             return (taken_if(taken), emit);
         }
@@ -255,7 +301,7 @@ fn taken_if(taken: bool) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::{Chord, KeyTracker};
+    use crate::input::Chord;
     use crate::keyboard::{PhysKey, Row};
 
     const CTRL_SHIFT: Mods = Mods {
@@ -344,6 +390,11 @@ mod tests {
             self.ev(key, false)
         }
 
+        /// What the input thread does before each event.
+        fn reconcile(&mut self, is_down: impl Fn(Key) -> bool) {
+            self.f.reconcile(&mut self.t, is_down);
+        }
+
         fn release_hotkey(&mut self) {
             for k in [NamedKey::F(10), NamedKey::Shift, NamedKey::Ctrl] {
                 self.release(Key::Named(k));
@@ -355,15 +406,94 @@ mod tests {
     const PASS: Verdict = Verdict::Pass;
 
     #[test]
-    fn the_hotkeys_own_repeats_and_release_are_taken() {
+    fn the_hotkeys_own_repeats_are_taken_and_its_release_passes() {
+        // Windows saw the hotkey key's press, so its release must reach
+        // Windows too, or the key reads as down until its next press.
+        for phase in [Phase::Searching, Phase::Picking] {
+            let mut r = Rig::after_hotkey();
+            r.phase = phase;
+            let f10 = Key::Named(NamedKey::F(10));
+            assert_eq!(r.press(f10), (SWALLOW, None), "repeat, {phase:?}");
+            assert!(r.f.holding());
+            assert!(r.f.taken_keys().is_empty(), "not carried to a next pick");
+            assert_eq!(r.release(f10), (PASS, None), "{phase:?}");
+            assert!(!r.f.holding());
+        }
+    }
+
+    #[test]
+    fn the_hotkeys_key_keeps_the_hook_until_released_after_exit() {
         let mut r = Rig::after_hotkey();
-        assert_eq!(
-            r.press(Key::Named(NamedKey::F(10))),
-            (SWALLOW, None),
-            "repeat"
-        );
-        assert_eq!(r.release(Key::Named(NamedKey::F(10))), (SWALLOW, None));
+        r.f.exit();
+        assert!(r.f.holding());
+        let f10 = Key::Named(NamedKey::F(10));
+        r.reconcile(|_| true);
+        assert_eq!(r.press(f10), (SWALLOW, None), "repeat after exit");
+        assert_eq!(r.release(f10), (PASS, None));
         assert!(!r.f.holding());
+    }
+
+    #[test]
+    fn reconcile_keeps_keys_whose_press_was_taken() {
+        // Windows never saw a taken press, so the real key state reads
+        // the key as up while it's held: that mustn't count as a missed
+        // release, or the release would reach the app.
+        for key in [
+            letter('f'),
+            Key::Named(NamedKey::Backspace),
+            Key::Named(NamedKey::Esc),
+        ] {
+            let mut r = Rig::clean();
+            r.phase = Phase::Picking;
+            r.press(key);
+            r.reconcile(|_| false);
+            assert!(r.t.is_held(key), "{key:?} still held for the tracker");
+            let (verdict, _) = r.press(key);
+            assert_eq!(verdict, SWALLOW, "{key:?} repeat");
+            r.f.exit();
+            r.reconcile(|_| false);
+            assert!(r.f.holding(), "{key:?}");
+            assert_eq!(r.release(key), (SWALLOW, None), "{key:?} release");
+            assert!(!r.f.holding());
+        }
+    }
+
+    #[test]
+    fn reconcile_forgets_keys_whose_press_passed() {
+        // A key typed into the app during the search, whose release went
+        // by unseen: its next press is a press, not a repeat.
+        let mut r = Rig::clean();
+        r.press(letter('x'));
+        r.phase = Phase::Picking;
+        r.reconcile(|_| false);
+        assert!(!r.t.is_held(letter('x')));
+        assert_eq!(
+            r.press(letter('x')),
+            (SWALLOW, Some(Emit::Key(PickModifier::None))),
+            "a fresh press types a label"
+        );
+    }
+
+    #[test]
+    fn carried_keys_stay_taken_whatever_the_real_state_says() {
+        // The previous pick took `f`'s press, so the real key state reads
+        // it as up; the next pick (a menu step, a re-search) still takes
+        // its repeats and release.
+        let mut old = Rig::clean();
+        old.phase = Phase::Picking;
+        old.press(letter('f'));
+        old.f.exit();
+        let mut new = Rig::clean();
+        for key in old.f.taken_keys() {
+            new.t.track(key, true);
+            new.f.seed_taken_key(key);
+        }
+        new.reconcile(|_| false);
+        assert!(new.f.holding());
+        assert_eq!(new.press(letter('f')), (SWALLOW, None), "repeat");
+        new.reconcile(|_| false);
+        assert_eq!(new.release(letter('f')), (SWALLOW, None));
+        assert!(!new.f.holding());
     }
 
     #[test]
@@ -379,7 +509,7 @@ mod tests {
         let mut new = Rig::clean();
         for key in old.f.taken_keys() {
             new.t.track(key, true);
-            new.f.seed_held_key(key);
+            new.f.seed_taken_key(key);
         }
         assert_eq!(
             new.press(letter('f')),
@@ -593,10 +723,10 @@ mod tests {
         // before the hook saw them.
         let mut r = Rig::after_hotkey();
         r.phase = Phase::Picking;
-        r.f.reconcile(|_| false);
+        r.reconcile(|_| false);
+        assert!(!r.f.holding());
         // Shift pressed now counts, and F10 is a fresh press (a toggle),
         // not a repeat of a held key.
-        r.t.reset();
         r.press(Key::Named(NamedKey::Shift));
         assert_eq!(
             r.press(letter('f')),
@@ -613,9 +743,9 @@ mod tests {
     #[test]
     fn reconcile_keeps_keys_that_are_really_down() {
         let mut r = Rig::after_hotkey();
-        r.f.reconcile(|_| true);
+        r.reconcile(|_| true);
         assert!(r.f.holding());
-        assert_eq!(r.release(Key::Named(NamedKey::F(10))), (SWALLOW, None));
+        assert_eq!(r.press(Key::Named(NamedKey::F(10))), (SWALLOW, None));
     }
 
     #[test]

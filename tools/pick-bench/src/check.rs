@@ -388,6 +388,15 @@ fn num(s: &BTreeMap<String, String>, k: &str) -> i64 {
     s.get(k).and_then(|v| v.parse().ok()).unwrap_or(-1)
 }
 
+/// How many key-ups the page got since `s0` without their key-down
+/// (`ups`): releases of keys whose press jumpkey took. Read after a
+/// moment, since a release can land after the action. `None` if none.
+fn leaked_ups(hwnd: isize, s0: &BTreeMap<String, String>) -> Option<i64> {
+    pump_sleep(Duration::from_millis(100));
+    let n = num(&page_state(hwnd), "ups") - num(s0, "ups");
+    (n != 0).then_some(n)
+}
+
 /// Focus the fixture page and let it settle; wait out the cache.
 fn ready_page(rig: &mut Rig) -> Result<BTreeMap<String, String>> {
     window::focus(rig.target.hwnd)?;
@@ -551,6 +560,9 @@ fn pick_click(rig: &mut Rig, rep: usize) -> CaseResult {
             num(&s1, "keys") - num(&s0, "keys")
         );
     }
+    if let Some(n) = leaked_ups(rig.target.hwnd, &s0) {
+        fail!("{n} key release(s) leaked into the page");
+    }
     Ok(Ok(format!("{} chars", label.chars().count())))
 }
 
@@ -663,6 +675,9 @@ fn prefix_backspace(rig: &mut Rig, rep: usize) -> CaseResult {
     if num(&s1, "keys") != num(&s0, "keys") {
         fail!("{variant}: keys leaked into the page");
     }
+    if let Some(n) = leaked_ups(rig.target.hwnd, &s0) {
+        fail!("{variant}: {n} key release(s) leaked into the page");
+    }
     Ok(Ok(variant.into()))
 }
 
@@ -684,6 +699,9 @@ fn esc_cancel(rig: &mut Rig) -> CaseResult {
     }
     if num(&s1, "esc") != num(&s0, "esc") {
         fail!("Esc reached the page");
+    }
+    if let Some(n) = leaked_ups(rig.target.hwnd, &s0) {
+        fail!("{n} key release(s) leaked into the page");
     }
     Ok(Ok(String::new()))
 }
@@ -1027,6 +1045,9 @@ fn scroll_basic(rig: &mut Rig, rep: usize) -> CaseResult {
     if num(&s1, "keys") != num(&s0, "keys") {
         fail!("scroll keys reached the page");
     }
+    if let Some(n) = leaked_ups(rig.target.hwnd, &s0) {
+        fail!("{n} key release(s) leaked into the page");
+    }
     if num(&s1, "esc") != num(&s0, "esc") {
         fail!("Esc reached the page");
     }
@@ -1263,6 +1284,9 @@ fn menu_in_window(rig: &mut Rig, rep: usize) -> CaseResult {
     }
     if num(&s1, "keys") != num(&s0, "keys") {
         fail!("key(s) leaked into the page");
+    }
+    if let Some(n) = leaked_ups(hwnd, &s0) {
+        fail!("{n} key release(s) leaked into the page");
     }
     if s1.get("menu").map(String::as_str) != Some("closed") {
         fail!("the menu is still open after picking an item");
@@ -1732,6 +1756,9 @@ fn precheck_moved_once(rig: &mut Rig) -> Result<Option<std::result::Result<Strin
     }
     if num(&s1, "keys") != num(&s0, "keys") {
         attempt_fail!("key(s) leaked into the page");
+    }
+    if let Some(n) = leaked_ups(rig.target.hwnd, &s0) {
+        attempt_fail!("{n} key release(s) leaked into the page");
     }
     Ok(Some(Ok(String::new())))
 }
