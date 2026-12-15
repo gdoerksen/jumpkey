@@ -161,7 +161,7 @@ pub(super) fn find_in_window_menu(
     let menu = innermost_menu(automation, menu)?;
     let items = menu_items(
         &menu,
-        &menu_item_condition(automation)?,
+        &in_window_item_condition(automation)?,
         &cache_request(automation)?,
     )?;
     if items.is_empty() {
@@ -344,6 +344,22 @@ fn menu_item_condition(automation: &UIAutomation) -> uiautomation::Result<UICond
     )
 }
 
+/// A menu item in a menu drawn inside a window: VS Code shows the items
+/// that toggle (View > Appearance > Full Screen) as check boxes inside
+/// the `Menu`, and could show radio buttons the same way. Only used
+/// under a `Menu`; popup windows keep [`menu_item_condition`], so a
+/// check box in some other floating window isn't taken for a menu.
+fn in_window_item_condition(automation: &UIAutomation) -> uiautomation::Result<UICondition> {
+    let of_type = |t: ControlType| {
+        automation.create_property_condition(UIProperty::ControlType, Variant::from(t as i32), None)
+    };
+    let toggles = automation.create_or_condition(
+        of_type(ControlType::CheckBox)?,
+        of_type(ControlType::RadioButton)?,
+    )?;
+    automation.create_or_condition(of_type(ControlType::MenuItem)?, toggles)
+}
+
 /// The properties a menu item is read with, in one cross-process call.
 fn cache_request(automation: &UIAutomation) -> uiautomation::Result<UICacheRequest> {
     let req = automation.create_cache_request()?;
@@ -480,20 +496,30 @@ fn menu_items(
 /// first native window on the way up. A focused menu-bar item with no
 /// menu open has none.
 ///
+/// A focused check box or radio button counts only when its parent is a
+/// `Menu` (VS Code's toggling menu items, see
+/// [`in_window_item_condition`]).
+///
 /// With the focus on anything but a menu or a menu item, which is the
-/// usual case, this costs one cross-process call.
+/// usual case, this costs one cross-process call (two for a check box
+/// or radio button).
 fn focused_menu(automation: &UIAutomation) -> Option<(UIElement, HWND)> {
     let req = automation.create_cache_request().ok()?;
     req.add_property(UIProperty::ControlType).ok()?;
     req.add_property(UIProperty::NativeWindowHandle).ok()?;
     let mut el = automation.get_focused_element_build_cache(&req).ok()?;
-    if !matches!(
-        el.get_cached_control_type(),
-        Ok(ControlType::MenuItem | ControlType::Menu)
-    ) {
-        return None;
-    }
     let walker = automation.get_control_view_walker().ok()?;
+    match el.get_cached_control_type() {
+        Ok(ControlType::MenuItem | ControlType::Menu) => {}
+        Ok(ControlType::CheckBox | ControlType::RadioButton) => {
+            let parent = walker.get_parent_build_cache(&el, &req).ok()?;
+            if parent.get_cached_control_type().ok() != Some(ControlType::Menu) {
+                return None;
+            }
+            el = parent;
+        }
+        _ => return None,
+    }
     let mut menu = None;
     for depth in 0..MAX_FOCUS_DEPTH + MAX_WINDOW_DEPTH {
         if menu.is_none() {
