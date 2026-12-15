@@ -1,4 +1,4 @@
-# Roadmap step 7b: menu mode (plan, 2026-12-13; PRs 1 and 2 open 2026-12-14)
+# Roadmap step 7b: menu mode (plan, 2026-12-13; PRs 1–3 open 2026-12-14)
 
 Goal (#31, #33): labels on open menus, and one gesture through menu → submenu → item.
 Builds on step 6 (the pick machine, the hook during picks, the no-activate overlay)
@@ -307,3 +307,39 @@ default; overnight-style live runs allowed.
   (Vivaldi's context menu); VS Code by script
   (`target/step7b-test/vscode_chain.py`: menu bar → File → a submenu →
   Backspace → Backspace).
+
+## PR 3 as built (2026-12-14)
+
+Owner answer: A (this PR), then the small issues. Question 6 (Alt
+chords) was already moot, so PR 3 is the pointer fix (#46, #51) and the
+review statuses.
+
+- **One click routine.** `app::click::plan` (core, tested on Linux) turns
+  a click into pointer steps: an absolute jump to the element's centre,
+  the presses, and a jump back. `windows::click_at` sends them as one
+  `SendInput` batch, tagged so the pick's mouse hook ignores them. Every
+  mouse click goes through it: right-click, double-click, `Action::Click`
+  and the invoke cascade's last resort, which used the `uiautomation`
+  crate's `click()` (a ~0.5 s glide, #51).
+- **Putting the pointer back:** after everything but a right-click. A
+  context menu opens at the pointer, and some apps read the pointer when
+  they place it, after the click has been delivered, so moving it away
+  could move the menu. In a menu, a pointer left over an item highlights
+  it and can open a submenu on hover between levels; the jump back avoids
+  that.
+- **Why one batch:** `SetCursorPos` after `SendInput` could overtake the
+  clicks, which the system handles later, and the click would land where
+  the pointer was put back. Absolute units in the same batch keep the
+  order.
+- **Exact pixels:** Windows maps a unit `n` to `n * size / 65536` rounded
+  down, so the plan rounds up. Checked live on this machine's 3-monitor
+  desktop (8330×2160, starting at x = -1050): every sampled point on a
+  monitor came out on the pixel asked for. Points in the gaps between
+  monitors snap to a monitor, but an element centre or the user's
+  pointer is never there.
+- **Not changed:** the point is still the centre (UIA's clickable point
+  would cost a call per click and many apps don't provide one).
+- Checks: `pick-modifiers` now parks the pointer first and checks that a
+  double-click puts it back on that exact pixel and a right-click leaves
+  it on the button. The PR 2 build fails it (2 of 3 reps: the pointer
+  stays on the button).
