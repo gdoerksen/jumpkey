@@ -36,16 +36,28 @@
 //!   shows fresh labels, at most [`MAX_RESEARCHES`] times. A moved
 //!   element whose labels came from a search for this pick is acted on:
 //!   it's still the element the user picked.
+//! - **Through the menus** (roadmap step 7b): picking a menu item that
+//!   opened a submenu ([`ActionPath::Submenu`]) searches again, waiting
+//!   for the submenu, and shows its labels, when the request follows
+//!   submenus. Backspace with nothing typed on a menu's labels closes
+//!   that menu level and labels what is open then: the menu it came
+//!   from, or, with none left, the app (owner, 2026-12-13). On labels
+//!   that aren't a menu's it cancels the pick (owner, 2026-12-14). A
+//!   double- or right-click on a menu item looks briefly for a menu it
+//!   opened, as a plain pick of a menu-bar item does. The steps are
+//!   searches of the same pick, like a re-search, so they can be
+//!   cancelled the same way and the pick keeps one record.
 
 use std::collections::HashMap;
 
 use crate::action::Action;
+use crate::model::Role;
 use crate::scroll::{ExitReason, PickKind};
 
 use super::hints::{Hint, PickModifier};
 use super::pick::{PickKey, PickSession, PickStep};
 use super::snapshot::{Chosen, Snapshot};
-use super::source::{MenuKind, Outcome, PreCheck, SearchRequest};
+use super::source::{ActionPath, MenuKind, MenuSig, MenuWait, Outcome, PreCheck, SearchRequest};
 
 /// How many times a pick searches again after its element went stale
 /// before it gives up (owner, 2026-11-22).
@@ -69,6 +81,10 @@ pub struct Request {
     /// Searches run again because the picked element went stale (0 for
     /// the hotkey's own search).
     pub researches: u32,
+    /// Submenus the pick went into.
+    pub submenus: u32,
+    /// Menu levels closed with Backspace.
+    pub menu_backs: u32,
 }
 
 /// Something the user asked jumpkey to do (a hotkey, the tray, or the
@@ -112,6 +128,8 @@ pub enum CancelBy {
     /// The main thread didn't take input for 2 s, so the keyboard hook
     /// let keys through and the pick closed.
     Stalled,
+    /// Backspace with nothing typed, on labels that aren't a menu's.
+    Backspace,
 }
 
 impl CancelBy {
@@ -127,6 +145,7 @@ impl CancelBy {
             Self::OtherHotkey => "other_hotkey",
             Self::Quit => "quit",
             Self::Stalled => "stalled",
+            Self::Backspace => "backspace",
         }
     }
 }
@@ -296,6 +315,10 @@ pub struct PickSummary {
     /// run, and the pick was still the user's current one: the user is
     /// told, since nothing happened.
     pub gave_up: bool,
+    /// Submenus the pick went into.
+    pub submenus: u32,
+    /// Menu levels closed with Backspace.
+    pub menu_backs: u32,
 }
 
 impl PickSummary {
@@ -312,6 +335,8 @@ impl PickSummary {
             modifier: None,
             researches: req.researches,
             gave_up: false,
+            submenus: req.submenus,
+            menu_backs: req.menu_backs,
         }
     }
 }
@@ -364,6 +389,10 @@ struct Running {
     count: usize,
     from_cache: bool,
     menu: Option<MenuKind>,
+    /// The menu whose labels showed, if they were a menu's.
+    menu_sig: Option<MenuSig>,
+    /// An element pick of a menu item.
+    menu_item: bool,
     keys: u32,
     backspaces: u32,
     modifier: Option<PickModifier>,
@@ -515,6 +544,8 @@ impl<H> Machine<H> {
                     kind,
                     search,
                     researches: 0,
+                    submenus: 0,
+                    menu_backs: 0,
                 };
                 self.next_id += 1;
                 self.state = State::Searching(req);
@@ -586,6 +617,17 @@ impl<H> Machine<H> {
             ) => self.end_live(PickEnd::Cancelled(CancelBy::Esc), out),
             (State::Picking(_), Input::Cancel(by)) => self.end_live(PickEnd::Cancelled(by), out),
             (State::Picking(p), Input::Key { key, modifier }) => {
+                if key == PickKey::Backspace && p.session.typed().is_empty() {
+                    if let Some(from) = p.snapshot.menu_sig() {
+                        self.menu_back(from, out);
+                    } else {
+                        // Nothing left to go back to: the pick is over
+                        // (owner, 2026-12-14).
+                        p.backspaces += 1;
+                        self.end_live(PickEnd::Cancelled(CancelBy::Backspace), out);
+                    }
+                    return;
+                }
                 let step = p.session.on_key(key, modifier);
                 if step.typed_a_char() {
                     p.keys += 1;
@@ -631,6 +673,12 @@ impl<H> Machine<H> {
             count: p.snapshot.len(),
             from_cache: p.snapshot.from_cache(),
             menu: p.snapshot.menu(),
+            menu_sig: p.snapshot.menu_sig(),
+            menu_item: p.req.kind == PickKind::Element
+                && p.snapshot
+                    .elements()
+                    .get(index)
+                    .is_some_and(|e| e.role == Role::MenuItem),
             keys: p.keys,
             backspaces: p.backspaces,
             modifier,
@@ -652,6 +700,31 @@ impl<H> Machine<H> {
                 running.end(PickEnd::Failed("picked label has no element".into())),
             )),
         }
+    }
+
+    /// Backspace with nothing typed on the labels of menu `from`: close
+    /// that level and label what is open then.
+    fn menu_back(&mut self, from: MenuSig, out: &mut Vec<Effect<H>>) {
+        let State::Picking(p) = std::mem::replace(&mut self.state, State::Idle) else {
+            return;
+        };
+        out.push(Effect::HideLabels { req: p.req.id });
+        let again = Request {
+            search: SearchRequest {
+                fresh: true,
+                menu_wait: Some(MenuWait {
+                    from: Some(from),
+                    close_level: true,
+                    tentative: None,
+                }),
+                ..p.req.search
+            },
+            menu_backs: p.req.menu_backs + 1,
+            ..p.req
+        };
+        self.carried = Some((again.id, p.keys, p.backspaces + 1));
+        self.state = State::Searching(again);
+        out.push(Effect::BeginSearch(again));
     }
 
     fn search_done(
@@ -679,6 +752,21 @@ impl<H> Machine<H> {
                 out.push(Effect::EndPick(base(PickEnd::Failed(error))));
                 return;
             }
+        };
+        let tentative = request.search.menu_wait.and_then(|w| w.tentative);
+        if let (Some(path), true) = (tentative, snapshot.is_empty()) {
+            // A menu item was invoked and no menu opened: the pick was
+            // that action.
+            out.push(Effect::EndPick(base(PickEnd::Done(Outcome::Done(path)))));
+            return;
+        }
+        let request = if tentative.is_some() {
+            Request {
+                submenus: request.submenus + 1,
+                ..request
+            }
+        } else {
+            request
         };
         if snapshot.is_empty() {
             out.push(Effect::EndPick(PickSummary {
@@ -722,6 +810,40 @@ impl<H> Machine<H> {
         let Some(running) = self.acting.remove(&req) else {
             return;
         };
+        // A submenu opened: go on into it, if the pick follows submenus
+        // and the user hasn't moved on. A menu item invoked outside any
+        // menu (a menu-bar item that doesn't report its menu, as in VS
+        // Code), or double- or right-clicked anywhere, may have opened
+        // one: look, briefly.
+        let search = running.req.search;
+        let clicked = running.modifier.is_some_and(|m| m != PickModifier::None);
+        let step = match outcome {
+            Outcome::Done(ActionPath::Submenu) => Some(None),
+            Outcome::Done(path) if running.menu_item && (running.menu_sig.is_none() || clicked) => {
+                Some(Some(path))
+            }
+            _ => None,
+        };
+        if let (Some(tentative), true) = (step, current && search.menus && search.follow_submenus) {
+            let again = Request {
+                search: SearchRequest {
+                    fresh: true,
+                    menu_wait: Some(MenuWait {
+                        from: running.menu_sig,
+                        close_level: false,
+                        tentative,
+                    }),
+                    ..search
+                },
+                // A tentative step counts once a menu turns up.
+                submenus: running.req.submenus + u32::from(tentative.is_none()),
+                ..running.req
+            };
+            self.carried = Some((again.id, running.keys, running.backspaces));
+            self.state = State::Searching(again);
+            out.push(Effect::BeginSearch(again));
+            return;
+        }
         // Stale: search again and show fresh labels, unless the user has
         // moved on (another pick started) or the pick is out of tries.
         if matches!(outcome, Outcome::Stale(_))
@@ -731,6 +853,7 @@ impl<H> Machine<H> {
             let again = Request {
                 search: SearchRequest {
                     fresh: true,
+                    menu_wait: None,
                     ..running.req.search
                 },
                 researches: running.req.researches + 1,
@@ -758,7 +881,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::app::hints::element_hints;
     use crate::app::snapshot::{id_for_slot, slot_of};
-    use crate::app::source::{ActionPath, PickContext, StaleReason};
+    use crate::app::source::{PickContext, StaleReason};
     use crate::config::ScopeMode;
     use crate::model::{Bounds, Element, Role};
 
@@ -821,6 +944,8 @@ pub(crate) mod tests {
                 ctx: PickContext::default(),
                 fresh: false,
                 menus: false,
+                follow_submenus: false,
+                menu_wait: None,
             },
         }
     }
@@ -1140,18 +1265,11 @@ pub(crate) mod tests {
         r.pick(PickKind::Element);
         r.found(1, &["x", "y"]);
         assert_eq!(r.input(key('z')), ["typed#1 \"\""], "wrong letter resets");
-        assert_eq!(
-            r.input(Input::Key {
-                key: PickKey::Backspace,
-                modifier: PickModifier::None
-            }),
-            ["typed#1 \"\""]
-        );
         assert!(r.input(key(',')).is_empty(), "stray non-letter ignored");
         r.input(key('b'));
         r.done(1);
         let s = r.summary();
-        assert_eq!((s.keys, s.backspaces, s.count), (2, 1, 2));
+        assert_eq!((s.keys, s.backspaces, s.count), (2, 0, 2));
     }
 
     #[test]
@@ -1480,6 +1598,322 @@ pub(crate) mod tests {
         assert_eq!(r.summary().menu, Some(MenuKind::Popup));
     }
 
+    const BACKSPACE: Input = Input::Key {
+        key: PickKey::Backspace,
+        modifier: PickModifier::None,
+    };
+
+    /// An element pick that looks for menus, following submenus or not.
+    fn menu_pick(follow_submenus: bool) -> Command {
+        let Command::Pick { kind, search } = pick_cmd(PickKind::Element) else {
+            unreachable!()
+        };
+        Command::Pick {
+            kind,
+            search: SearchRequest {
+                menus: true,
+                follow_submenus,
+                ..search
+            },
+        }
+    }
+
+    fn found_menu(r: &mut Rig, req: u64, names: &[&'static str]) -> Vec<String> {
+        r.send(Event::SearchDone {
+            req: ReqId(req),
+            result: Ok(snapshot(names).in_menu(MenuKind::Popup)),
+        })
+    }
+
+    fn opened_submenu(r: &mut Rig, req: u64) -> Vec<String> {
+        r.send(Event::ActionDone {
+            req: ReqId(req),
+            outcome: Outcome::Done(ActionPath::Submenu),
+        })
+    }
+
+    fn sig(names: &[&'static str]) -> Option<MenuSig> {
+        snapshot(names).in_menu(MenuKind::Popup).menu_sig()
+    }
+
+    #[test]
+    fn picking_a_submenu_item_labels_the_submenu() {
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_menu(&mut r, 1, &["new", "recent"]);
+        // Sorted right to left: "recent" gets `a`.
+        assert_eq!(r.input(key('a')), ["hide#1", "perform#1 recent Invoke"]);
+        assert_eq!(opened_submenu(&mut r, 1), ["search#1 Element"]);
+        let again = r.searched();
+        assert_eq!(
+            again.search.menu_wait,
+            Some(MenuWait {
+                from: sig(&["new", "recent"]),
+                close_level: false,
+                tentative: None,
+            }),
+            "waits for a menu other than the one labelled"
+        );
+        assert!(again.search.fresh);
+        assert_eq!((again.submenus, again.researches), (1, 0));
+        assert_eq!(r.m.live_request(), Some(ReqId(1)), "the same pick");
+
+        assert_eq!(found_menu(&mut r, 1, &["a.txt", "b.txt"]), ["show#1 a,b"]);
+        assert_eq!(r.input(key('b')), ["hide#1", "perform#1 a.txt Invoke"]);
+        assert_eq!(r.done(1), ["end#1 picked"]);
+        let s = r.summary();
+        assert_eq!((s.submenus, s.menu_backs, s.keys), (1, 0, 2));
+        assert_eq!(s.menu, Some(MenuKind::Popup));
+    }
+
+    #[test]
+    fn with_auto_reshow_off_the_pick_ends_when_the_submenu_opens() {
+        let mut r = Rig::new();
+        r.cmd(menu_pick(false));
+        found_menu(&mut r, 1, &["new", "recent"]);
+        r.input(key('a'));
+        assert_eq!(opened_submenu(&mut r, 1), ["end#1 picked"]);
+        assert_eq!(r.summary().submenus, 0);
+
+        // Nor without the menu setting (the search would label the app).
+        let mut r = Rig::new();
+        r.cmd(pick_cmd(PickKind::Element));
+        r.found(1, &["file", "edit"]);
+        r.input(key('a'));
+        assert_eq!(opened_submenu(&mut r, 1), ["end#1 picked"]);
+    }
+
+    #[test]
+    fn a_menu_bar_item_labels_the_menu_it_opens() {
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        r.found(1, &["file", "edit"]);
+        r.input(key('a'));
+        assert_eq!(opened_submenu(&mut r, 1), ["search#1 Element"]);
+        assert_eq!(
+            r.searched().search.menu_wait,
+            Some(MenuWait {
+                from: None,
+                close_level: false,
+                tentative: None,
+            }),
+            "labels that weren't a menu's: wait for any menu"
+        );
+    }
+
+    /// A snapshot of menu items (a menu bar), not on a menu.
+    fn menu_bar(names: &[&'static str]) -> Snapshot<Names> {
+        let s = snapshot(names);
+        let elements = s
+            .elements()
+            .iter()
+            .map(|e| Element {
+                role: Role::MenuItem,
+                ..e.clone()
+            })
+            .collect();
+        Snapshot::new(elements, Arc::new(names.to_vec()), false)
+    }
+
+    fn found_bar(r: &mut Rig, req: u64, names: &[&'static str]) -> Vec<String> {
+        r.send(Event::SearchDone {
+            req: ReqId(req),
+            result: Ok(menu_bar(names)),
+        })
+    }
+
+    #[test]
+    fn a_menu_item_outside_a_menu_may_open_one() {
+        // VS Code's menu-bar items don't report their menus: invoked.
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_bar(&mut r, 1, &["file", "edit"]);
+        assert_eq!(r.input(key('a')), ["hide#1", "perform#1 edit Invoke"]);
+        assert_eq!(r.done(1), ["search#1 Element"]);
+        let again = r.searched();
+        assert_eq!(
+            again.search.menu_wait,
+            Some(MenuWait {
+                from: None,
+                close_level: false,
+                tentative: Some(ActionPath::Invoke),
+            })
+        );
+        assert_eq!(again.submenus, 0, "not yet: no menu may open");
+        assert_eq!(found_menu(&mut r, 1, &["copy", "paste"]), ["show#1 a,b"]);
+        r.input(ESC);
+        assert_eq!(r.summary().submenus, 1, "a menu did open");
+    }
+
+    #[test]
+    fn when_no_menu_opens_the_pick_was_the_action() {
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_bar(&mut r, 1, &["file", "edit"]);
+        r.input(key('a'));
+        r.done(1);
+        assert_eq!(
+            r.send(Event::SearchDone {
+                req: ReqId(1),
+                result: Ok(Snapshot::new(Vec::new(), Names::default(), false)),
+            }),
+            ["end#1 picked"]
+        );
+        let s = r.summary();
+        assert_eq!(s.end, PickEnd::Done(Outcome::Done(ActionPath::Invoke)));
+        assert_eq!(s.submenus, 0);
+    }
+
+    #[test]
+    fn a_double_or_right_click_on_a_menu_item_looks_for_a_menu() {
+        for modifier in [PickModifier::Ctrl, PickModifier::Shift] {
+            // On a menu-bar item.
+            let mut r = Rig::new();
+            r.cmd(menu_pick(true));
+            found_bar(&mut r, 1, &["file", "edit"]);
+            r.input(key_mod('a', modifier));
+            assert_eq!(r.done(1), ["search#1 Element"]);
+            assert_eq!(r.searched().search.menu_wait.unwrap().from, None);
+            // On a menu: from that menu.
+            let mut r = Rig::new();
+            r.cmd(menu_pick(true));
+            let menu = menu_bar(&["new", "recent"]).in_menu(MenuKind::InWindow);
+            let from = menu.menu_sig();
+            r.send(Event::SearchDone {
+                req: ReqId(1),
+                result: Ok(menu),
+            });
+            r.input(key_mod('a', modifier));
+            assert_eq!(r.done(1), ["search#1 Element"]);
+            let wait = r.searched().search.menu_wait.unwrap();
+            assert_eq!((wait.from, wait.close_level), (from, false));
+            assert!(wait.tentative.is_some());
+        }
+    }
+
+    #[test]
+    fn only_menu_items_look_for_a_menu() {
+        // Buttons.
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        r.found(1, &["ok", "cancel"]);
+        r.input(key('a'));
+        assert_eq!(r.done(1), ["end#1 picked"]);
+        // A leaf item on a menu: it ran, and the menu closed.
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        r.send(Event::SearchDone {
+            req: ReqId(1),
+            result: Ok(menu_bar(&["cut", "copy"]).in_menu(MenuKind::Popup)),
+        });
+        r.input(key('a'));
+        assert_eq!(r.done(1), ["end#1 picked"]);
+        // Without following submenus.
+        let mut r = Rig::new();
+        r.cmd(menu_pick(false));
+        found_bar(&mut r, 1, &["file", "edit"]);
+        r.input(key('a'));
+        assert_eq!(r.done(1), ["end#1 picked"]);
+    }
+
+    #[test]
+    fn backspace_with_nothing_typed_closes_a_menu_level() {
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_menu(&mut r, 1, &["a.txt", "b.txt"]);
+        assert_eq!(r.input(BACKSPACE), ["hide#1", "search#1 Element"]);
+        let again = r.searched();
+        assert_eq!(
+            again.search.menu_wait,
+            Some(MenuWait {
+                from: sig(&["a.txt", "b.txt"]),
+                close_level: true,
+                tentative: None,
+            })
+        );
+        assert_eq!(again.menu_backs, 1);
+        // The menu below gets labels (or, with none left, the app).
+        assert_eq!(found_menu(&mut r, 1, &["new", "recent"]), ["show#1 a,b"]);
+        r.input(ESC);
+        let s = r.summary();
+        assert_eq!((s.menu_backs, s.backspaces), (1, 1));
+    }
+
+    #[test]
+    fn backspace_erases_typed_letters_first_and_only_menus_go_up() {
+        const MANY: [&str; 27] = [
+            "m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12", "m13",
+            "m14", "m15", "m16", "m17", "m18", "m19", "m20", "m21", "m22", "m23", "m24", "m25",
+            "m26",
+        ];
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_menu(&mut r, 1, &MANY);
+        assert_eq!(r.input(key('a')), ["typed#1 \"a\""]);
+        assert_eq!(r.input(BACKSPACE), ["typed#1 \"\""], "erases");
+        assert_eq!(
+            r.input(BACKSPACE),
+            ["hide#1", "search#1 Element"],
+            "then up"
+        );
+
+        // Labels that aren't a menu's: Backspace with nothing typed
+        // closes them (owner, 2026-12-14).
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        r.found(1, &["x", "y"]);
+        assert_eq!(r.input(BACKSPACE), ["hide#1", "end#1 cancelled backspace"]);
+        assert_eq!(r.summary().backspaces, 1);
+        assert_eq!(r.m.state_name(), "idle");
+    }
+
+    #[test]
+    fn a_menu_step_is_cancelled_like_any_search() {
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_menu(&mut r, 1, &["new", "recent"]);
+        r.input(key('a'));
+        opened_submenu(&mut r, 1);
+        assert_eq!(r.input(ESC), ["end#1 cancelled esc"]);
+        assert_eq!(r.summary().submenus, 1);
+        assert!(
+            found_menu(&mut r, 1, &["a.txt"]).is_empty(),
+            "late reply dropped"
+        );
+
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_menu(&mut r, 1, &["new", "recent"]);
+        r.input(BACKSPACE);
+        assert_eq!(r.cmd(menu_pick(true)), ["end#1 cancelled hotkey"]);
+    }
+
+    #[test]
+    fn a_submenu_opened_after_the_user_moved_on_just_ends_its_pick() {
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_menu(&mut r, 1, &["new", "recent"]);
+        r.input(key('a'));
+        r.cmd(menu_pick(true)); // a new pick while the action runs
+        assert_eq!(opened_submenu(&mut r, 1), ["end#1 picked"]);
+        assert_eq!(r.m.live_request(), Some(ReqId(2)));
+    }
+
+    #[test]
+    fn a_research_after_a_menu_step_doesnt_wait_again() {
+        let mut r = Rig::new();
+        r.cmd(menu_pick(true));
+        found_menu(&mut r, 1, &["new", "recent"]);
+        r.input(key('a'));
+        opened_submenu(&mut r, 1);
+        found_menu(&mut r, 1, &["a.txt", "b.txt"]);
+        r.input(key('a'));
+        r.stale(1, StaleReason::Gone);
+        let again = r.searched();
+        assert_eq!(again.search.menu_wait, None);
+        assert_eq!((again.researches, again.submenus), (1, 1));
+    }
+
     #[test]
     fn a_labeler_that_drops_labels_fails_the_pick() {
         struct Short;
@@ -1517,8 +1951,12 @@ pub(crate) mod tests {
                     ctx: PickContext::default(),
                     fresh: false,
                     menus: false,
+                    follow_submenus: false,
+                    menu_wait: None,
                 },
                 researches: 0,
+                submenus: 0,
+                menu_backs: 0,
             },
             &mut s,
         );
@@ -1668,7 +2106,8 @@ pub(crate) mod tests {
                 2 => Event::Command(Command::Scroll),
                 3 => Event::Command(Command::Settings),
                 4 => Event::Input(ESC),
-                5 => Event::Input(Input::Key {
+                // Rarer: with nothing typed it ends the pick.
+                5 if rng.below(3) == 0 => Event::Input(Input::Key {
                     key: PickKey::Backspace,
                     modifier: PickModifier::None,
                 }),

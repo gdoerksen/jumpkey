@@ -177,6 +177,8 @@ pub struct Runtime {
     hint_order: HintOrder,
     /// Label only an open menu (`[experimental] label_only_menu`).
     label_only_menu: bool,
+    /// Label the submenu a pick opens (`[menus] auto_reshow`).
+    auto_reshow: bool,
 }
 
 impl Runtime {
@@ -191,6 +193,7 @@ impl Runtime {
             scope_mode: config.scope.mode,
             hint_order: config.hints.order,
             label_only_menu: config.experimental.label_only_menu,
+            auto_reshow: config.menus.auto_reshow,
         }
     }
 
@@ -507,6 +510,12 @@ impl Shell {
     /// pick (not close the one showing) begins its trace here, and the
     /// context is captured now, while the user's window is in front.
     fn command_for(&mut self, action: HotkeyAction, driver: &Driver<Handles>) -> Command {
+        tracing::debug!(
+            ?action,
+            state = driver.machine().state_name(),
+            hook = self.pick_input.is_some(),
+            "hotkey"
+        );
         let kind = match action {
             HotkeyAction::PickElement => PickKind::Element,
             HotkeyAction::PickWindow => PickKind::Window,
@@ -518,6 +527,8 @@ impl Shell {
             ctx: PickContext::default(),
             fresh: false,
             menus: self.runtime.label_only_menu,
+            follow_submenus: self.runtime.auto_reshow,
+            menu_wait: None,
         };
         if driver.machine().live_kind() == Some(kind) {
             // Closes the pick that's showing: no trace, no context.
@@ -603,8 +614,10 @@ impl Shell {
     }
 
     fn begin_search(&mut self, req: Request) -> Option<Event<Handles>> {
-        // A re-search (the picked element was stale) continues its
-        // pick's trace; a new pick takes the one `command_for` began.
+        // A re-search (the picked element was stale) or a menu step
+        // continues its pick's trace; a new pick takes the one
+        // `command_for` began.
+        let new_pick = !self.traces.contains_key(&req.id);
         let trace = self.traces.entry(req.id).or_insert_with(|| {
             self.pending_trace.take().unwrap_or_else(|| {
                 let name = match req.kind {
@@ -660,9 +673,19 @@ impl Shell {
             main_thread_id: unsafe { GetCurrentThreadId() },
             wake_message: WM_USER_INPUT,
             foreground: target,
+            hotkey_pressed: new_pick,
         }) {
             Ok(hook) => {
                 trace.hook_installed(hook.install_us());
+                // A step through the menus: the user is typing labels,
+                // and a letter that reached the app now would pick one
+                // of its menu items by its accelerator. Swallow keys as
+                // if the labels showed (they are dropped meanwhile). Not
+                // while only looking whether a menu opened: then the
+                // pick may be over, and the keys are the app's.
+                if req.search.menu_wait.is_some_and(|w| w.tentative.is_none()) {
+                    hook.set_picking(self.activate_overlay);
+                }
                 self.pick_input = Some(hook);
                 self.pick_input_req = Some(req.id);
             }
@@ -1063,7 +1086,14 @@ impl Labeler<Handles> for Shell {
 impl Ports<Handles> for Shell {
     fn apply(&mut self, effect: Effect<Handles>) -> Option<Event<Handles>> {
         match effect {
-            Effect::BeginSearch(req) => self.begin_search(req),
+            Effect::BeginSearch(req) => {
+                tracing::debug!(
+                    req = req.id.0,
+                    menu_wait = req.search.menu_wait.is_some(),
+                    "search begins"
+                );
+                self.begin_search(req)
+            }
             Effect::ShowLabels { req, kind, hints } => {
                 let style = match kind {
                     PickKind::Element => self.runtime.element_style,

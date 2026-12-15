@@ -25,11 +25,35 @@
 //!
 //! The window picker never looks for menus (owner decision): its search
 //! doesn't come through here.
+//!
+//! ## Through the menus (PR 2)
+//!
+//! A menu item with a submenu is opened rather than invoked
+//! ([`ActionPath::Submenu`](super::ActionPath::Submenu)); the machine
+//! then searches again with a [`MenuWait`] from the menu whose labels
+//! showed, and the search waits until the open menu is another one (the
+//! submenu) and labels it. Backspace with nothing typed closes the
+//! innermost menu ([`ElementSource::close_menu_level`]) and waits the
+//! same way: the menu that is open then (the one the submenu came from)
+//! gets labels, and with none left the pick labels the app as usual.
+//! The menus spike saw every submenu appear 7–24 ms after it was opened
+//! and never move afterwards, but VS Code fills a submenu in over a few
+//! frames, and right after Esc closes one of its submenus there can be
+//! a moment with no menu found. So a new reading is taken once it has
+//! held for [`MenuTiming::settle`]; after [`MenuTiming::cap`] whatever
+//! is open is labelled.
+//!
+//! VS Code's menu-bar items report no submenu, so after a plain pick of
+//! any menu item that wasn't on a menu the search waits too, but only a
+//! short while ([`MenuWait::tentative`]): a menu that opens gets
+//! labels, and if none does the pick is over.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::snapshot::Snapshot;
-use super::source::{ElementSource, MenuProbe, PickContext, SearchRequest, WindowRef};
+use super::source::{
+    ElementSource, MenuProbe, MenuSig, MenuWait, PickContext, SearchRequest, WindowRef,
+};
 
 /// How long to wait before asking again about an open menu whose items
 /// couldn't be read.
@@ -40,6 +64,36 @@ pub const MENU_RETRY: Duration = Duration::from_millis(60);
 /// other always-on-top window of the app.
 pub const MAX_MENU_CANDIDATES: usize = 6;
 
+/// The waits in a menu search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuTiming {
+    /// Before asking again about an open menu with no items yet.
+    pub retry: Duration,
+    /// Between looks for the next menu, while waiting for one.
+    pub poll: Duration,
+    /// How long a new reading (another menu, or none) must hold before
+    /// it is taken. VS Code fills a submenu in over a few frames, and
+    /// right after Esc closes a submenu there can be a moment with no
+    /// menu found at all; labelling either would be wrong.
+    pub settle: Duration,
+    /// The longest a search waits for the next menu (owner: 500 ms).
+    pub cap: Duration,
+    /// The longest it waits when no menu may open at all
+    /// ([`MenuWait::tentative`]): the keys typed meanwhile are dropped.
+    pub tentative_cap: Duration,
+}
+
+impl MenuTiming {
+    /// The waits jumpkey uses.
+    pub const LIVE: Self = Self {
+        retry: MENU_RETRY,
+        poll: Duration::from_millis(10),
+        settle: Duration::from_millis(30),
+        cap: Duration::from_millis(500),
+        tentative_cap: Duration::from_millis(250),
+    };
+}
+
 /// The search a pick runs: the open menu's items when
 /// [`SearchRequest::menus`] is set and the target's app has a menu open,
 /// otherwise the usual search of the request's scope.
@@ -48,31 +102,131 @@ pub const MAX_MENU_CANDIDATES: usize = 6;
 /// then a menu drawn inside the window
 /// ([`ElementSource::find_in_window_menu`]); both before the search, so
 /// a menu's labels don't wait for a walk that would be thrown away.
+/// With a [`SearchRequest::menu_wait`], see the module docs.
 ///
 /// A failure to look for a menu is logged and ignored: a pick should
 /// never fail because of the menu check.
 pub fn search_for_pick<S: ElementSource>(
     source: &mut S,
     req: &SearchRequest,
-    retry: Duration,
+    timing: &MenuTiming,
 ) -> anyhow::Result<Snapshot<S::Handle>> {
     if !req.menus || req.ctx.target.is_none() {
         return source.search(req);
     }
-    if let Some(menu) = open_menu(source, &req.ctx, retry) {
+    if let Some(wait) = req.menu_wait {
+        if let Some(menu) = wait_for_menu(source, &req.ctx, wait, timing) {
+            return Ok(menu);
+        }
+        if wait.tentative.is_some() {
+            // Nothing opened: the action was all there was.
+            return Ok(Snapshot::new(Vec::new(), S::Handle::default(), false));
+        }
+        return source.search(req);
+    }
+    if let Some(menu) = open_menu(source, &req.ctx, timing.retry) {
         return Ok(menu);
     }
-    let span = crate::tel_span!("menu_in_window").entered();
-    let menu = source.find_in_window_menu(&req.ctx);
-    drop(span);
-    match menu {
-        Ok(Some(menu)) if !menu.is_empty() => return Ok(menu),
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "looking for an in-window menu failed");
-        }
+    if let Some(menu) = in_window_menu(source, &req.ctx) {
+        return Ok(menu);
     }
     source.search(req)
+}
+
+/// The menu drawn inside the target's window, if one is open and has
+/// items.
+fn in_window_menu<S: ElementSource>(
+    source: &mut S,
+    ctx: &PickContext,
+) -> Option<Snapshot<S::Handle>> {
+    let span = crate::tel_span!("menu_in_window").entered();
+    let menu = source.find_in_window_menu(ctx);
+    drop(span);
+    match menu {
+        Ok(Some(menu)) if !menu.is_empty() => Some(menu),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "looking for an in-window menu failed");
+            None
+        }
+    }
+}
+
+/// Take the step `wait` describes and wait for the open menu to change
+/// and hold ([`MenuTiming::settle`]): the menu that is open then
+/// (`None`: none), or after [`MenuTiming::cap`] whatever menu is open.
+/// A tentative wait whose menu never changed finds nothing.
+fn wait_for_menu<S: ElementSource>(
+    source: &mut S,
+    ctx: &PickContext,
+    wait: MenuWait,
+    timing: &MenuTiming,
+) -> Option<Snapshot<S::Handle>> {
+    let span = crate::tel_span!(
+        "menu_wait",
+        close_level = wait.close_level,
+        polls = 0u64,
+        changed = false
+    )
+    .entered();
+    if wait.close_level {
+        if let Err(e) = source.close_menu_level(ctx) {
+            tracing::warn!(error = %format!("{e:#}"), "closing a menu level failed");
+        }
+    }
+    let cap = if wait.tentative.is_some() {
+        timing.tentative_cap
+    } else {
+        timing.cap
+    };
+    let started = Instant::now();
+    let mut polls = 0u64;
+    // The latest reading (its menu, `None` for none) and since when it
+    // has held.
+    let mut seen: Option<(Option<MenuSig>, Instant)> = None;
+    loop {
+        polls += 1;
+        let menu = any_menu(source, ctx);
+        let sig = menu.as_ref().and_then(Snapshot::menu_sig);
+        let now = Instant::now();
+        let steady = match seen {
+            Some((before, since)) if before == sig => now - since >= timing.settle,
+            _ => {
+                seen = Some((sig, now));
+                false
+            }
+        };
+        let changed = sig != wait.from;
+        if (changed && steady) || now - started >= cap {
+            crate::tel_record!(span, "polls", polls);
+            crate::tel_record!(span, "changed", changed);
+            if !changed {
+                tracing::debug!(
+                    polls,
+                    "the menu didn't change in time; labelling what is open"
+                );
+                if wait.tentative.is_some() {
+                    // The action opened nothing.
+                    return None;
+                }
+            }
+            return menu;
+        }
+        std::thread::sleep(timing.poll);
+    }
+}
+
+/// The open menu with items, looked for once: a popup, else an in-window
+/// menu.
+fn any_menu<S: ElementSource>(source: &mut S, ctx: &PickContext) -> Option<Snapshot<S::Handle>> {
+    match source.find_open_menu(ctx) {
+        Ok(MenuProbe::Found(menu)) if !menu.is_empty() => return Some(menu),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::debug!(error = %format!("{e:#}"), "looking for an open menu failed");
+        }
+    }
+    in_window_menu(source, ctx)
 }
 
 /// The open menu's items, asking a second time if a menu is open but
@@ -222,8 +376,9 @@ mod tests {
         searched: usize,
         /// The in-window answer (asked after the search), and how often
         /// it was asked; whether the search had run by then.
-        in_window: Option<anyhow::Result<Option<Snapshot<Names>>>>,
+        in_window: VecDeque<anyhow::Result<Option<Snapshot<Names>>>>,
         asked_in_window: usize,
+        closed_levels: usize,
         searched_before_in_window: bool,
         search_fails: bool,
     }
@@ -234,15 +389,16 @@ mod tests {
                 probes: probes.into(),
                 probed: 0,
                 searched: 0,
-                in_window: None,
+                in_window: VecDeque::new(),
                 asked_in_window: 0,
+                closed_levels: 0,
                 searched_before_in_window: false,
                 search_fails: false,
             }
         }
 
         fn with_in_window(mut self, answer: anyhow::Result<Option<Snapshot<Names>>>) -> Self {
-            self.in_window = Some(answer);
+            self.in_window.push_back(answer);
             self
         }
     }
@@ -273,7 +429,12 @@ mod tests {
         ) -> anyhow::Result<Option<Snapshot<Names>>> {
             self.asked_in_window += 1;
             self.searched_before_in_window = self.searched > 0;
-            self.in_window.take().unwrap_or(Ok(None))
+            self.in_window.pop_front().unwrap_or(Ok(None))
+        }
+
+        fn close_menu_level(&mut self, _: &PickContext) -> anyhow::Result<()> {
+            self.closed_levels += 1;
+            Ok(())
         }
     }
 
@@ -290,8 +451,18 @@ mod tests {
             },
             fresh: false,
             menus,
+            follow_submenus: true,
+            menu_wait: None,
         }
     }
+
+    const TIMING: MenuTiming = MenuTiming {
+        retry: Duration::ZERO,
+        poll: Duration::ZERO,
+        settle: Duration::ZERO,
+        cap: Duration::from_secs(5),
+        tentative_cap: Duration::from_secs(5),
+    };
 
     fn names(s: &Snapshot<Names>) -> Vec<&'static str> {
         s.elements()
@@ -301,7 +472,7 @@ mod tests {
     }
 
     fn run(fake: &mut Fake, req: &SearchRequest) -> Snapshot<Names> {
-        search_for_pick(fake, req, Duration::ZERO).unwrap()
+        search_for_pick(fake, req, &TIMING).unwrap()
     }
 
     #[test]
@@ -346,7 +517,7 @@ mod tests {
         }
         let mut fake = Fake::new(vec![]);
         fake.search_fails = true;
-        assert!(search_for_pick(&mut fake, &req(true), Duration::ZERO).is_err());
+        assert!(search_for_pick(&mut fake, &req(true), &TIMING).is_err());
     }
 
     #[test]
@@ -413,6 +584,252 @@ mod tests {
             (1, 1),
             "an error isn't retried"
         );
+    }
+
+    fn sig(items: &[&'static str]) -> Option<crate::app::MenuSig> {
+        snapshot(items).in_menu(MenuKind::Popup).menu_sig()
+    }
+
+    fn waiting(from: Option<crate::app::MenuSig>, close_level: bool) -> SearchRequest {
+        SearchRequest {
+            fresh: true,
+            menu_wait: Some(MenuWait {
+                from,
+                close_level,
+                tentative: None,
+            }),
+            ..req(true)
+        }
+    }
+
+    const PARENT: &[&str] = &["new", "open", "recent"];
+    const SUB: &[&str] = &["a.txt", "b.txt"];
+
+    #[test]
+    fn a_submenu_is_labelled_once_it_appears() {
+        let mut fake = Fake::new(vec![
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &waiting(sig(PARENT), false));
+        assert_eq!(names(&s), SUB);
+        assert_eq!((fake.probed, fake.searched, fake.closed_levels), (4, 0, 0));
+    }
+
+    #[test]
+    fn going_up_closes_a_level_and_labels_the_menu_below() {
+        let mut fake = Fake::new(vec![
+            Ok(menu(SUB, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &waiting(sig(SUB), true));
+        assert_eq!(names(&s), PARENT);
+        assert_eq!((fake.closed_levels, fake.searched), (1, 0));
+    }
+
+    #[test]
+    fn closing_the_last_menu_labels_the_app() {
+        let mut fake = Fake::new(vec![Ok(menu(PARENT, MenuKind::Popup)), Ok(MenuProbe::None)]);
+        let s = run(&mut fake, &waiting(sig(PARENT), true));
+        assert_eq!(names(&s), ["page", "button"]);
+        assert_eq!(s.menu(), None);
+        assert_eq!((fake.closed_levels, fake.probed, fake.searched), (1, 3, 1));
+    }
+
+    #[test]
+    fn a_menu_that_doesnt_change_in_time_is_labelled_anyway() {
+        let mut fake = Fake::new(vec![Ok(menu(PARENT, MenuKind::Popup))]);
+        let timing = MenuTiming {
+            cap: Duration::ZERO,
+            ..TIMING
+        };
+        let s = search_for_pick(&mut fake, &waiting(sig(PARENT), false), &timing).unwrap();
+        assert_eq!(names(&s), PARENT, "whatever is open (owner, 2026-12-13)");
+        assert_eq!(fake.probed, 1);
+    }
+
+    #[test]
+    fn a_menu_bar_item_labels_the_menu_it_opens() {
+        let mut fake = Fake::new(vec![
+            Ok(MenuProbe::None),
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &waiting(None, false));
+        assert_eq!(names(&s), PARENT);
+        assert_eq!((fake.probed, fake.searched), (3, 0));
+    }
+
+    #[test]
+    fn no_menu_opening_in_time_labels_the_app() {
+        let mut fake = Fake::new(vec![]);
+        let timing = MenuTiming {
+            cap: Duration::ZERO,
+            ..TIMING
+        };
+        let s = search_for_pick(&mut fake, &waiting(None, false), &timing).unwrap();
+        assert_eq!(names(&s), ["page", "button"]);
+        assert_eq!(fake.searched, 1);
+    }
+
+    #[test]
+    fn an_in_window_submenu_is_found_from_the_focus() {
+        let in_window = |items| Ok(Some(snapshot(items).in_menu(MenuKind::InWindow)));
+        let mut fake = Fake::new(vec![])
+            .with_in_window(in_window(PARENT))
+            .with_in_window(in_window(SUB))
+            .with_in_window(in_window(SUB));
+        let from = snapshot(PARENT).in_menu(MenuKind::InWindow).menu_sig();
+        let s = run(&mut fake, &waiting(from, false));
+        assert_eq!(names(&s), SUB);
+        assert_eq!(s.menu(), Some(MenuKind::InWindow));
+        assert_eq!((fake.asked_in_window, fake.searched), (3, 0));
+    }
+
+    #[test]
+    fn a_submenu_still_filling_in_is_labelled_once_it_holds() {
+        // VS Code draws a submenu's items over a few frames.
+        let mut fake = Fake::new(vec![
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(&["a.txt"], MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &waiting(sig(PARENT), false));
+        assert_eq!(names(&s), SUB, "all of its items");
+    }
+
+    #[test]
+    fn a_moment_with_no_menu_after_going_up_isnt_taken_for_none() {
+        // Right after Esc closes a VS Code submenu, the focus can be
+        // between menus for a moment.
+        let mut fake = Fake::new(vec![
+            Ok(menu(SUB, MenuKind::Popup)),
+            Ok(MenuProbe::None),
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &waiting(sig(SUB), true));
+        assert_eq!(names(&s), PARENT);
+        assert_eq!(fake.searched, 0, "the app isn't labelled");
+    }
+
+    #[test]
+    fn a_new_reading_must_hold_for_the_settle_time() {
+        let mut fake = Fake::new(vec![]);
+        for _ in 0..1000 {
+            fake.probes.push_back(Ok(menu(SUB, MenuKind::Popup)));
+        }
+        let timing = MenuTiming {
+            poll: Duration::from_millis(1),
+            settle: Duration::from_millis(20),
+            ..TIMING
+        };
+        let started = Instant::now();
+        let s = search_for_pick(&mut fake, &waiting(sig(PARENT), false), &timing).unwrap();
+        assert_eq!(names(&s), SUB);
+        assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    fn tentative(from: Option<crate::app::MenuSig>) -> SearchRequest {
+        SearchRequest {
+            fresh: true,
+            menu_wait: Some(MenuWait {
+                from,
+                close_level: false,
+                tentative: Some(crate::app::ActionPath::Invoke),
+            }),
+            ..req(true)
+        }
+    }
+
+    #[test]
+    fn a_menu_bar_item_without_a_known_submenu_labels_the_menu_that_opens() {
+        let mut fake = Fake::new(vec![
+            Ok(MenuProbe::None),
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(PARENT, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &tentative(None));
+        assert_eq!(names(&s), PARENT);
+        assert_eq!(fake.searched, 0);
+    }
+
+    #[test]
+    fn when_no_menu_opens_a_tentative_wait_finds_nothing() {
+        let mut fake = Fake::new(vec![]);
+        let timing = MenuTiming {
+            tentative_cap: Duration::ZERO,
+            ..TIMING
+        };
+        let s = search_for_pick(&mut fake, &tentative(None), &timing).unwrap();
+        assert!(s.is_empty(), "the action was all there was");
+        assert_eq!(fake.searched, 0, "the app isn't labelled again");
+    }
+
+    #[test]
+    fn a_tentative_wait_from_a_menu_that_stays_finds_nothing() {
+        // A double-click on a menu item that opened nothing.
+        let mut fake = Fake::new(vec![]);
+        for _ in 0..3 {
+            fake.probes.push_back(Ok(menu(PARENT, MenuKind::Popup)));
+        }
+        let timing = MenuTiming {
+            tentative_cap: Duration::ZERO,
+            ..TIMING
+        };
+        let s = search_for_pick(&mut fake, &tentative(sig(PARENT)), &timing).unwrap();
+        assert!(s.is_empty(), "the same menu isn't labelled again");
+        assert_eq!(fake.searched, 0);
+    }
+
+    #[test]
+    fn a_tentative_wait_from_a_menu_that_closed_finds_nothing() {
+        let mut fake = Fake::new(vec![Ok(MenuProbe::None), Ok(MenuProbe::None)]);
+        let s = run(&mut fake, &tentative(sig(PARENT)));
+        assert!(s.is_empty());
+        assert_eq!(fake.searched, 0);
+    }
+
+    #[test]
+    fn a_tentative_wait_from_a_menu_labels_the_menu_it_opened() {
+        // A double-click on a submenu item.
+        let mut fake = Fake::new(vec![
+            Ok(menu(PARENT, MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+            Ok(menu(SUB, MenuKind::Popup)),
+        ]);
+        let s = run(&mut fake, &tentative(sig(PARENT)));
+        assert_eq!(names(&s), SUB);
+    }
+
+    #[test]
+    fn a_tentative_wait_is_the_shorter_one() {
+        // With no menu, a tentative wait gives up at its own cap.
+        let mut fake = Fake::new(vec![]);
+        let timing = MenuTiming {
+            cap: Duration::from_secs(60),
+            tentative_cap: Duration::ZERO,
+            ..TIMING
+        };
+        let started = Instant::now();
+        let s = search_for_pick(&mut fake, &tentative(None), &timing).unwrap();
+        assert!(s.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_wait_without_the_menu_setting_is_just_a_search() {
+        let mut fake = Fake::new(vec![Ok(menu(SUB, MenuKind::Popup))]);
+        let r = SearchRequest {
+            menus: false,
+            ..waiting(sig(PARENT), true)
+        };
+        assert_eq!(names(&run(&mut fake, &r)), ["page", "button"]);
+        assert_eq!((fake.probed, fake.closed_levels), (0, 0));
     }
 
     fn w(id: u64, process: u32) -> TopWindow {

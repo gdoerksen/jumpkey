@@ -172,6 +172,8 @@ mod imp {
             },
             fresh: true,
             menus: false,
+            follow_submenus: false,
+            menu_wait: None,
         };
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(seconds) {

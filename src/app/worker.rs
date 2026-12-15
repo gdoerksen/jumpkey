@@ -169,7 +169,7 @@ pub fn serve<S: ElementSource>(
                 )
                 .entered();
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    super::menu::search_for_pick(source, &search, super::menu::MENU_RETRY)
+                    super::menu::search_for_pick(source, &search, &super::menu::MenuTiming::LIVE)
                 }))
                 .unwrap_or_else(|panic| Err(anyhow::anyhow!(panicked("search", &panic))))
                 .map_err(|e| format!("{e:#}"));
@@ -292,8 +292,12 @@ mod tests {
                 ctx: PickContext::default(),
                 fresh: false,
                 menus: false,
+                follow_submenus: false,
+                menu_wait: None,
             },
             researches: 0,
+            submenus: 0,
+            menu_backs: 0,
         }
     }
 

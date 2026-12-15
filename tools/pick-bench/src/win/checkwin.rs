@@ -1,6 +1,7 @@
 //! A small Win32 window owned by the harness, for `check` cases that
 //! need a classic Win32 target: a menu bar (lone-Alt check) and a popup
-//! menu that must stay open while jumpkey's labels show (menu check).
+//! menu that must stay open while jumpkey's labels show (menu check),
+//! and a popup with a submenu (going into submenus and back up).
 //!
 //! It runs on its own thread because `TrackPopupMenu` runs a modal loop
 //! until the menu closes, and the harness's main thread must keep
@@ -28,9 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::window::{hwnd, raw, window_pid};
 
 /// Posted to the window: open the popup menu (modal until it closes).
+/// `wParam` 1: the popup with a submenu.
 const WM_OPEN_POPUP: u32 = WM_APP + 1;
 
-/// The last popup-menu command chosen (100 + item index), or 0.
+/// The last menu command chosen, or 0: 100 + item index for the popup,
+/// 110 + item index for its submenu, 200 + 10 × menu + item for the
+/// menu bar's menus.
 static LAST_COMMAND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub struct CheckWindow {
@@ -43,11 +47,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     match m {
         WM_OPEN_POPUP => {
             let popup = CreatePopupMenu().unwrap_or_default();
-            for (i, text) in [w!("Alpha"), w!("Bravo"), w!("Charlie"), w!("Delta")]
-                .into_iter()
-                .enumerate()
-            {
-                let _ = AppendMenuW(popup, MF_STRING, 100 + i, text);
+            if w.0 == 1 {
+                let _ = AppendMenuW(popup, MF_STRING, 100, w!("Alpha"));
+                let _ = AppendMenuW(popup, MF_STRING, 101, w!("Bravo"));
+                let sub = CreatePopupMenu().unwrap_or_default();
+                for (i, text) in [w!("Xray"), w!("Yankee"), w!("Zulu")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let _ = AppendMenuW(sub, MF_STRING, 110 + i, text);
+                }
+                let _ = AppendMenuW(popup, MF_POPUP, sub.0 as usize, w!("More"));
+            } else {
+                for (i, text) in [w!("Alpha"), w!("Bravo"), w!("Charlie"), w!("Delta")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let _ = AppendMenuW(popup, MF_STRING, 100 + i, text);
+                }
             }
             let mut r = RECT::default();
             let _ = GetClientRect(h, &mut r);
@@ -72,7 +89,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         windows::Win32::UI::WindowsAndMessaging::WM_COMMAND => {
             let id = w.0 & 0xFFFF;
-            if (100..104).contains(&id) {
+            if (100..300).contains(&id) {
                 LAST_COMMAND.store(id, std::sync::atomic::Ordering::SeqCst);
             }
             LRESULT(0)
@@ -91,13 +108,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 
 unsafe fn menu_bar() -> HMENU {
     let bar = CreateMenu().unwrap_or_default();
-    for (title, items) in [
+    for (j, (title, items)) in [
         (w!("File"), [w!("Open"), w!("Save")]),
         (w!("Edit"), [w!("Copy"), w!("Paste")]),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let sub = CreatePopupMenu().unwrap_or_default();
         for (i, text) in items.into_iter().enumerate() {
-            let _ = AppendMenuW(sub, MF_STRING, 200 + i, text);
+            let _ = AppendMenuW(sub, MF_STRING, 200 + 10 * j + i, text);
         }
         let _ = AppendMenuW(bar, MF_POPUP, sub.0 as usize, title);
     }
@@ -192,13 +212,47 @@ impl CheckWindow {
         }
     }
 
+    /// Open the popup menu whose third item, More, has a submenu.
+    pub fn open_nested_popup(&self) {
+        unsafe {
+            let _ = PostMessageW(hwnd(self.hwnd), WM_OPEN_POPUP, WPARAM(1), LPARAM(0));
+        }
+    }
+
     /// The popup-menu item chosen since the last [`Self::reset_command`]
     /// (0-based), if any.
     pub fn last_command(&self) -> Option<usize> {
+        self.last_id().map(|id| id - 100)
+    }
+
+    /// The command id chosen since the last [`Self::reset_command`] (see
+    /// `LAST_COMMAND`), if any.
+    pub fn last_id(&self) -> Option<usize> {
         match LAST_COMMAND.load(std::sync::atomic::Ordering::SeqCst) {
             0 => None,
-            id => Some(id - 100),
+            id => Some(id),
         }
+    }
+
+    /// Where the menu bar's item `i` is (`[x, y, w, h]`).
+    pub fn menu_bar_item_rect(&self, i: u32) -> Option<[i32; 4]> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetMenu, GetMenuItemRect};
+        let mut r = RECT::default();
+        // SAFETY: plain queries on this window's menu bar.
+        unsafe {
+            let bar = GetMenu(hwnd(self.hwnd));
+            GetMenuItemRect(hwnd(self.hwnd), bar, i, &mut r).ok()?;
+        }
+        Some([r.left, r.top, r.right - r.left, r.bottom - r.top])
+    }
+
+    /// The open popup menus' rectangles, topmost (the innermost submenu)
+    /// first.
+    pub fn popup_rects(&self) -> Vec<[i32; 4]> {
+        self.popup_windows()
+            .into_iter()
+            .filter_map(super::window::rect)
+            .collect()
     }
 
     pub fn reset_command(&self) {
@@ -216,19 +270,23 @@ impl CheckWindow {
     }
 
     fn popup_window(&self) -> Option<isize> {
+        self.popup_windows().into_iter().next()
+    }
+
+    /// This process's visible popup menus (`#32768`), in z-order.
+    fn popup_windows(&self) -> Vec<isize> {
         unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
-            let found = &mut *(lp.0 as *mut Option<isize>);
+            let found = &mut *(lp.0 as *mut Vec<isize>);
             if IsWindowVisible(h).as_bool() && window_pid(h) == std::process::id() {
                 let mut buf = [0u16; 16];
                 let n = GetClassNameW(h, &mut buf) as usize;
                 if String::from_utf16_lossy(&buf[..n]) == "#32768" {
-                    *found = Some(super::window::raw(h));
-                    return BOOL(0);
+                    found.push(super::window::raw(h));
                 }
             }
             BOOL(1)
         }
-        let mut found: Option<isize> = None;
+        let mut found: Vec<isize> = Vec::new();
         // SAFETY: the callback only runs during this call.
         unsafe {
             let _ = EnumWindows(Some(cb), LPARAM(&mut found as *mut _ as isize));

@@ -303,6 +303,8 @@ struct State {
     initial_scroll: crate::config::ScrollConfig,
     /// `[experimental]` is file-only too: carried through unchanged.
     initial_experimental: crate::config::ExperimentalConfig,
+    /// `[menus]` is file-only too: carried through unchanged.
+    initial_menus: crate::config::MenusConfig,
     /// `Some(_)` once the user clicks Save (or Reset to Defaults) and
     /// the resulting [`Config`] has been written to disk. Surfaced to
     /// [`show`] so the caller can hot-apply without re-reading the file.
@@ -1180,6 +1182,7 @@ unsafe fn build_controls(hwnd: HWND, hinstance: HINSTANCE, initial: &Config) {
         initial_colors: initial.colors.clone(),
         initial_scroll: initial.scroll.clone(),
         initial_experimental: initial.experimental.clone(),
+        initial_menus: initial.menus.clone(),
         saved_config: None,
     });
     STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -2045,6 +2048,7 @@ fn collect_config() -> Option<(Config, bool)> {
             },
             scroll: st.initial_scroll.clone(),
             experimental: st.initial_experimental.clone(),
+            menus: st.initial_menus.clone(),
         };
         Some((cfg, launch_startup))
     })

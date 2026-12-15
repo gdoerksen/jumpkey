@@ -1,4 +1,4 @@
-# Roadmap step 7b: menu mode (plan, 2026-12-13; PR 1 open 2026-12-14)
+# Roadmap step 7b: menu mode (plan, 2026-12-13; PRs 1 and 2 open 2026-12-14)
 
 Goal (#31, #33): labels on open menus, and one gesture through menu → submenu → item.
 Builds on step 6 (the pick machine, the hook during picks, the no-activate overlay)
@@ -251,3 +251,59 @@ What it means for the design:
   version cost p50 5.7 ms, p95 17.6 ms.
 - Checks: `menu-labels-win32`, `menu-in-window` (a `role=menu` in
   `check.html`, the VS Code shape), `menu-popup-chromium`.
+
+## PR 2 as built (2026-12-14)
+
+Owner answers for this PR: build it on PR 1's branch; `auto_reshow` on by
+default; overnight-style live runs allowed.
+
+- **No new machine state.** A step through the menus is another search of
+  the same pick (like a re-search): `SearchRequest::menu_wait`
+  (`MenuWait { from, close_level, tentative }`) makes the worker's search
+  wait until the open menu is no longer `from`, then label it. Esc, a
+  click or a hotkey cancel it like any search, and the pick keeps one
+  record (`submenus`, `menu_backs`).
+- **Which menu is which:** `MenuSig`, a hash of the menu's item bounds
+  (order-free). No menu handle crosses into the core, and it works the
+  same for popup windows and in-window menus.
+- **Going in:** `perform` on a `MenuItem` with Invoke reads its
+  ExpandCollapse state live (one call, menu items only, so ordinary
+  picks pay nothing): `Collapsed`/`PartiallyExpanded` → `Expand()`, and
+  `ActionPath::Submenu`; `Expanded` → `Submenu` as is. The machine then
+  searches with `MenuWait { from: the labelled menu }`.
+- **Menu bars:** Win32 menu-bar items report `Collapsed`, so they take
+  the same path. **VS Code's report `LeafNode`** (measured: all eight),
+  so a plain pick of any `MenuItem` whose labels weren't a menu's is
+  followed by a *tentative* wait (`tentative = Some(path)`, cap 250 ms,
+  keys not held back): a menu that opens gets labels and counts as a
+  submenu; none → the search returns an empty snapshot and the pick ends
+  as the action it was (`picked`), quietly.
+- **Going up:** Backspace with nothing typed on a menu's labels → the
+  worker sends Esc (tagged, so the pick's hook lets it through; only while
+  the target is still in front) and waits for the menu to change. What is
+  open then gets labels: the menu below, or with none left the app (a
+  normal search, owner's first-level rule). The same rule covers a pick
+  that started on a submenu.
+- **The wait:** poll every 10 ms (popup probe, then the in-window check),
+  label the first menu that differs from `from`; after 500 ms label what
+  is open (owner). Measured: Win32 submenu 2 polls / ~35 ms; Vivaldi and
+  VS Code similar.
+- **Keys during a step** are held back (the hook goes straight to the
+  Picking phase): a letter reaching an open menu would pick an item by its
+  accelerator. They are dropped, not queued.
+- **VS Code nests a submenu inside its parent `Menu`,** and the focus can
+  stay on the parent item, so the in-window search now takes the innermost
+  shown `Menu` under the focused one (one more cached call, menu picks
+  only). Before the fix the submenu step labelled both menus (20 labels).
+- **Vivaldi:** a submenu is its own window, topmost as expected. A
+  submenu whose only item is disabled (the input's spell-check submenu)
+  has nothing to label, so after 500 ms the parent is labelled again.
+- **Z-order isn't a reliable "newest":** right after a Win32 submenu
+  opens, `EnumWindows` can still list the parent first (seen by the
+  harness, 1 in 20). jumpkey's search compares with `from` instead, so it
+  doesn't depend on that.
+- Checks: `menu-chain`, `menu-backspace-up`, `menu-bar` (Win32 check
+  window: a popup with a submenu, and the menu bar), `menu-chain-chromium`
+  (Vivaldi's context menu); VS Code by script
+  (`target/step7b-test/vscode_chain.py`: menu bar → File → a submenu →
+  Backspace → Backspace).

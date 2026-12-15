@@ -95,6 +95,12 @@ pub(super) fn find_open_menu(
                 continue;
             }
         };
+        tracing::debug!(
+            window = w.0,
+            class = %class_name(hwnd_of(w)),
+            items = items.len(),
+            "menu candidate"
+        );
         if !items.is_empty() {
             tracing::debug!(
                 class = %class_name(hwnd_of(w)),
@@ -152,6 +158,7 @@ pub(super) fn find_in_window_menu(
     if window_ref(root) != target {
         return Ok(None);
     }
+    let menu = innermost_menu(automation, menu)?;
     let items = menu_items(
         &menu,
         &in_window_item_condition(automation)?,
@@ -162,6 +169,47 @@ pub(super) fn find_in_window_menu(
     }
     tracing::debug!(items = items.len(), "labelling an open in-window menu");
     Ok(Some(merged_snapshot(items).in_menu(MenuKind::InWindow)))
+}
+
+/// Close the innermost menu open in `ctx.target`'s app: an Esc key
+/// press, which every menu shape the spike saw takes as "close this
+/// level" (Win32, Chromium, XAML, WinUI and VS Code). Tagged as
+/// jumpkey's own input, so the pick's keyboard hook lets it through.
+/// Only sent while the target is still the foreground window, so the
+/// key can't reach another app.
+pub(super) fn close_menu_level(ctx: &PickContext) -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VK_ESCAPE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let Some(target) = ctx.target else {
+        anyhow::bail!("no target window");
+    };
+    // SAFETY: plain queries.
+    let front = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
+    if window_ref(front) != target {
+        anyhow::bail!("the target is no longer in front");
+    }
+    let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_ESCAPE,
+                wScan: 0x01,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: super::JUMPKEY_INPUT_TAG,
+            },
+        },
+    };
+    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+    // SAFETY: `inputs` is a valid array of INPUT for the call.
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        anyhow::bail!("SendInput sent {sent} of {} events", inputs.len());
+    }
+    Ok(())
 }
 
 /// Focus changes seen, bumped by the WinEvent hook.
@@ -494,6 +542,30 @@ fn focused_menu(automation: &UIAutomation) -> Option<(UIElement, HWND)> {
         el = walker.get_parent_build_cache(&el, &req).ok()?;
     }
     None
+}
+
+/// The innermost menu open inside `menu`: VS Code draws a submenu
+/// inside the menu it came from, and the focus can stay on the item
+/// that opened it, so the menu found from the focus can hold an open
+/// submenu, whose items are the ones to label. The last shown `Menu` in
+/// tree order is the innermost; `menu` itself when none is open.
+fn innermost_menu(automation: &UIAutomation, menu: UIElement) -> anyhow::Result<UIElement> {
+    let request = automation.create_cache_request()?;
+    request.add_property(UIProperty::BoundingRectangle)?;
+    let condition = automation.create_property_condition(
+        UIProperty::ControlType,
+        Variant::from(ControlType::Menu as i32),
+        None,
+    )?;
+    let nested = menu.find_all_build_cache(TreeScope::Descendants, &condition, &request)?;
+    Ok(nested
+        .into_iter()
+        .rev()
+        .find(|m| {
+            m.get_cached_bounding_rectangle()
+                .is_ok_and(|r| r.get_width() > 0 && r.get_height() > 0)
+        })
+        .unwrap_or(menu))
 }
 
 fn root_of(h: isize) -> HWND {

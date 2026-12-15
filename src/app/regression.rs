@@ -172,6 +172,8 @@ fn req(window: u64) -> SearchRequest {
         },
         fresh: false,
         menus: false,
+        follow_submenus: false,
+        menu_wait: None,
     }
 }
 

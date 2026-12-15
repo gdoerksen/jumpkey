@@ -64,6 +64,10 @@ pub const CASES: &[&str] = &[
     "menu-labels-win32",
     "menu-in-window",
     "menu-popup-chromium",
+    "menu-chain",
+    "menu-backspace-up",
+    "menu-bar",
+    "menu-chain-chromium",
     "scroll-basic",
     "scroll-to-pick",
     "scroll-to-window-pick",
@@ -348,6 +352,10 @@ fn run_case(rig: &mut Rig, case: &str, rep: usize) -> CaseResult {
         "menu-labels-win32" => menu_labels_win32(rig, rep),
         "menu-in-window" => menu_in_window(rig, rep),
         "menu-popup-chromium" => menu_popup_chromium(rig),
+        "menu-chain" => menu_chain(rig, rep),
+        "menu-backspace-up" => menu_backspace_up(rig),
+        "menu-bar" => menu_bar(rig, rep),
+        "menu-chain-chromium" => menu_chain_chromium(rig),
         "scroll-basic" => scroll_basic(rig, rep),
         "scroll-to-pick" => scroll_to_pick(rig),
         "precheck-moved" => precheck_moved(rig),
@@ -1293,6 +1301,290 @@ fn menu_popup_chromium(rig: &mut Rig) -> CaseResult {
         fail!("the menu didn't close on the second Esc");
     }
     Ok(Ok(format!("{n} labels")))
+}
+
+/// One show's labels: each label's text and rectangle.
+type Labels = Vec<(String, [i32; 4])>;
+
+/// The labels of the next show, all inside `rect` and `want` of them,
+/// top to bottom.
+fn labels_in(
+    rig: &mut Rig,
+    rect: [i32; 4],
+    want: usize,
+    what: &str,
+) -> Result<std::result::Result<Labels, String>> {
+    let Some(mut labels) = rig.labels.next(Duration::from_secs(2)) else {
+        fail!("no labels on {what}");
+    };
+    if let Some((l, r)) = labels.iter().find(|(_, r)| !inside(*r, rect)) {
+        let popups = rig
+            .checkwin
+            .as_ref()
+            .map(|c| c.popup_rects())
+            .unwrap_or_default();
+        fail!("label {l} at {r:?} is outside {what} at {rect:?} (menus open now: {popups:?})");
+    }
+    if labels.len() != want {
+        fail!("{} labels on {what}; want {want}", labels.len());
+    }
+    labels.sort_by_key(|(_, r)| r[1]);
+    Ok(Ok(labels))
+}
+
+/// Open the check window's popup with a submenu, show labels on it, and
+/// pick More: the labels come back on the submenu. Returns the overlay,
+/// the popup's and the submenu's rectangles, and the submenu's labels.
+#[allow(clippy::type_complexity)]
+fn into_submenu(
+    rig: &mut Rig,
+) -> Result<std::result::Result<(isize, [i32; 4], [i32; 4], Labels), String>> {
+    let h = checkwin(rig)?;
+    window::focus(h)?;
+    pump_sleep(CACHE_EXPIRY);
+    let cw = rig.checkwin.as_ref().unwrap();
+    cw.reset_command();
+    cw.open_nested_popup();
+    if !pump_until(Duration::from_secs(2), || {
+        rig.checkwin.as_ref().unwrap().popup_open()
+    }) {
+        bail!("the check window's popup menu didn't open");
+    }
+    pump_sleep(Duration::from_millis(200));
+    let Some(popup) = rig.checkwin.as_ref().unwrap().popup_rect() else {
+        bail!("can't read the popup menu's rectangle");
+    };
+    let Some(overlay) = press_and_show(rig, &rig.element.clone())? else {
+        fail!("no overlay while the menu was open");
+    };
+    let top = match labels_in(rig, popup, 3, "the menu")? {
+        Ok(l) => l,
+        Err(e) => return Ok(Err(e)),
+    };
+    // Alpha, Bravo, More: More has the submenu.
+    input::type_text(&top[2].0)?;
+    let Some(sub) = pump_until_some(Duration::from_secs(2), || {
+        // The one that isn't the menu: while a submenu is shown, the
+        // z-order can still list the menu first.
+        let rects = rig.checkwin.as_ref().unwrap().popup_rects();
+        if rects.len() == 2 {
+            rects.into_iter().find(|r| *r != popup)
+        } else {
+            None
+        }
+    }) else {
+        fail!("picking More didn't open its submenu");
+    };
+    let labels = match labels_in(rig, sub, 3, "the submenu")? {
+        Ok(l) => l,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(Ok((overlay, popup, sub, labels)))
+}
+
+/// Picking a menu item with a submenu opens it and labels it, and a
+/// label there picks its item (roadmap step 7b, PR 2).
+fn menu_chain(rig: &mut Rig, rep: usize) -> CaseResult {
+    let (overlay, _, _, labels) = match into_submenu(rig)? {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    let i = rep % 3;
+    input::type_text(&labels[i].0)?;
+    if !wait_hidden(rig, overlay, HIDE_TIMEOUT) {
+        fail!("overlay still showing after the label");
+    }
+    pump_until(HIDE_TIMEOUT, || {
+        rig.checkwin.as_ref().unwrap().last_id().is_some()
+    });
+    match rig.checkwin.as_ref().unwrap().last_id() {
+        Some(id) if id == 110 + i => Ok(Ok(format!("submenu item {i}"))),
+        Some(id) => fail!("picked command {id}, want {}", 110 + i),
+        None => fail!("no submenu item was picked"),
+    }
+}
+
+/// Backspace with nothing typed closes the submenu and labels the menu;
+/// again, closes the menu and labels the window.
+fn menu_backspace_up(rig: &mut Rig) -> CaseResult {
+    let (overlay, popup, _, _) = match into_submenu(rig)? {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    input::tap(0x08)?;
+    if let Err(e) = labels_in(rig, popup, 3, "the menu after Backspace")? {
+        return Ok(Err(e));
+    }
+    if rig.checkwin.as_ref().unwrap().popup_rects().len() != 1 {
+        fail!("the submenu is still open after Backspace");
+    }
+    input::tap(0x08)?;
+    let Some(labels) = rig.labels.next(Duration::from_secs(2)) else {
+        fail!("no labels after the second Backspace");
+    };
+    if rig.checkwin.as_ref().unwrap().popup_open() {
+        fail!("the menu is still open after the second Backspace");
+    }
+    if labels.iter().all(|(_, r)| inside(*r, popup)) {
+        fail!("labels still only where the menu was");
+    }
+    let n = labels.len();
+    input::tap_escape()?;
+    if !wait_hidden(rig, overlay, HIDE_TIMEOUT) {
+        fail!("Esc didn't close the labels");
+    }
+    if rig.checkwin.as_ref().unwrap().last_id().is_some() {
+        fail!("a menu command ran");
+    }
+    Ok(Ok(format!("{n} labels on the window")))
+}
+
+/// Picking a menu-bar item opens its menu and labels it.
+fn menu_bar(rig: &mut Rig, rep: usize) -> CaseResult {
+    let h = checkwin(rig)?;
+    window::focus(h)?;
+    pump_sleep(CACHE_EXPIRY);
+    let cw = rig.checkwin.as_ref().unwrap();
+    cw.reset_command();
+    let Some(edit) = cw.menu_bar_item_rect(1) else {
+        bail!("can't read the Edit menu's rectangle");
+    };
+    let Some(overlay) = press_and_show(rig, &rig.element.clone())? else {
+        fail!("no overlay over the check window");
+    };
+    let Some(labels) = rig.labels.next(Duration::from_secs(1)) else {
+        fail!("no labels line (telemetry build with JUMPKEY_BENCH_LABELS?)");
+    };
+    let Some(label) = label_for(&labels, edit) else {
+        fail!("no label on the Edit menu");
+    };
+    input::type_text(&label)?;
+    let Some(menu) = pump_until_some(Duration::from_secs(2), || {
+        rig.checkwin.as_ref().unwrap().popup_rect()
+    }) else {
+        fail!("picking Edit didn't open its menu");
+    };
+    let items = match labels_in(rig, menu, 2, "the Edit menu")? {
+        Ok(l) => l,
+        Err(e) => return Ok(Err(e)),
+    };
+    let i = rep % 2;
+    input::type_text(&items[i].0)?;
+    if !wait_hidden(rig, overlay, HIDE_TIMEOUT) {
+        fail!("overlay still showing after the label");
+    }
+    pump_until(HIDE_TIMEOUT, || {
+        rig.checkwin.as_ref().unwrap().last_id().is_some()
+    });
+    match rig.checkwin.as_ref().unwrap().last_id() {
+        Some(id) if id == 210 + i => Ok(Ok(format!("Edit item {i}"))),
+        Some(id) => fail!("picked command {id}, want {}", 210 + i),
+        None => fail!("no Edit item was picked"),
+    }
+}
+
+/// Vivaldi's context menu: picking an item with a submenu labels the
+/// submenu (a new popup window), and Backspace labels the menu again.
+fn menu_chain_chromium(rig: &mut Rig) -> CaseResult {
+    ready_page(rig)?;
+    let hwnd = rig.target.hwnd;
+    let pid = window::window_pid(window::hwnd(hwnd));
+    let before: std::collections::HashSet<isize> =
+        window::visible_windows_list(pid).into_iter().collect();
+    // Shift+F10: the context menu of the focused input.
+    input::key(0x10, false)?;
+    input::tap(0x79)?;
+    input::key(0x10, true)?;
+    let Some(popup) = pump_until_some(Duration::from_secs(2), || {
+        window::visible_windows_list(pid)
+            .into_iter()
+            .find(|w| *w != hwnd && !before.contains(w))
+    }) else {
+        bail!("Vivaldi's context menu didn't open");
+    };
+    pump_sleep(Duration::from_millis(300));
+    let Some(rect) = window::rect(popup) else {
+        bail!("can't read the context menu's rectangle");
+    };
+    // The last: the first (spell check) can have only a disabled item.
+    let Some(item) = rig.uia.submenu_items(popup).into_iter().last() else {
+        input::tap_escape()?;
+        bail!("the context menu has no item with a submenu");
+    };
+    let Some(overlay) = press_and_show(rig, &rig.element.clone())? else {
+        fail!("no overlay while the menu was open");
+    };
+    let Some(labels) = rig.labels.next(Duration::from_secs(1)) else {
+        fail!("no labels line (telemetry build with JUMPKEY_BENCH_LABELS?)");
+    };
+    let n = labels.len();
+    let Some(label) = label_for(&labels, item) else {
+        fail!("no label on the item with a submenu");
+    };
+    let open_before: std::collections::HashSet<isize> =
+        window::visible_windows_list(pid).into_iter().collect();
+    input::type_text(&label)?;
+    let Some(sub) = pump_until_some(Duration::from_secs(2), || {
+        window::visible_windows_list(pid)
+            .into_iter()
+            .find(|w| !open_before.contains(w))
+    }) else {
+        fail!("picking the item didn't open its submenu");
+    };
+    pump_sleep(Duration::from_millis(100));
+    let Some(sub_rect) = window::rect(sub) else {
+        fail!("can't read the submenu's rectangle");
+    };
+    let Some(sub_labels) = rig.labels.next(Duration::from_secs(2)) else {
+        fail!("no labels on the submenu");
+    };
+    if sub_labels.is_empty() {
+        fail!("no labels on the submenu");
+    }
+    if let Some((l, r)) = sub_labels.iter().find(|(_, r)| !inside(*r, sub_rect)) {
+        let what = rig.uia.describe(sub);
+        let parent = rig.uia.describe(popup);
+        input::tap_escape()?;
+        wait_hidden(rig, overlay, HIDE_TIMEOUT);
+        input::tap_escape()?;
+        input::tap_escape()?;
+        fail!("label {l} at {r:?} is outside the submenu at {sub_rect:?}; submenu: {what}; menu: {parent}");
+    }
+    let m = sub_labels.len();
+    input::tap(0x08)?;
+    let Some(up) = rig.labels.next(Duration::from_secs(2)) else {
+        fail!("no labels after Backspace");
+    };
+    if let Some((l, r)) = up.iter().find(|(_, r)| !inside(*r, rect)) {
+        fail!("after Backspace, label {l} at {r:?} is outside the menu at {rect:?}");
+    }
+    if up.len() != n {
+        fail!("after Backspace, {} labels; the menu had {n}", up.len());
+    }
+    let sub_closed = !window::visible_windows_list(pid).contains(&sub);
+    input::tap_escape()?;
+    if !wait_hidden(rig, overlay, HIDE_TIMEOUT) {
+        fail!("Esc didn't close the labels");
+    }
+    // Close the context menu.
+    input::tap_escape()?;
+    pump_until(Duration::from_secs(1), || {
+        !window::visible_windows_list(pid).contains(&popup)
+    });
+    if !sub_closed {
+        fail!("the submenu was still open after Backspace");
+    }
+    Ok(Ok(format!("{n} labels, submenu {m}")))
+}
+
+/// Poll `f` (pumping messages) until it returns something or `timeout`.
+fn pump_until_some<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let mut out = None;
+    pump_until(timeout, || {
+        out = f();
+        out.is_some()
+    });
+    out
 }
 
 // ---- labels file -------------------------------------------------------
