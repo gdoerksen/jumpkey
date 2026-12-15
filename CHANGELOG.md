@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Scroll mode.** `Ctrl+Alt+J` turns on keyboard scrolling for the window you're using, in the style of Homerow:
     - **Keys:** `h j k l` scroll. A tap moves one step, the size of a wheel notch; holding a key glides after 150 ms and speeds up smoothly. Shift makes it 3× faster. `d` / `u` scroll half a page, `g g` / `G` go to the top or bottom, and Tab, `1`–`9`, the arrow keys or Ctrl+N/P switch between the window's scrollable areas.
     - **Leaving:** Esc or the hotkey turns it off. So do a mouse click (the click still goes through), switching windows, locking the PC, and three unused keys in a row.
-    - **What stays the same:** the app keeps focus, so its menus stay open. Ctrl, Alt and Win shortcuts still reach it, and the pointer goes back where it was afterwards.
+    - **What stays the same:** the app keeps focus, so its menus stay open. Ctrl, Alt and Win shortcuts still reach it, and the pointer goes back where it was afterwards. The hotkey's own key, held a little long, doesn't turn scroll mode straight off, and its release reaches the app as it would without jumpkey, so Windows never thinks the key is still held.
     - **Indicator:** a blue outline marks the area being scrolled, with number badges on the others.
     - **Settings:**
         - The hotkey is in Settings and the tray menu.

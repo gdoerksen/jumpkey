@@ -150,8 +150,9 @@ impl Setup {
                 tracker.track(Key::Named(key), true);
             }
         }
-        // The hotkey's own key, if still down: its repeats and release
-        // are swallowed instead of toggling the mode off.
+        // The hotkey's own key, if still down: its repeats are swallowed
+        // instead of toggling the mode off; its release passes (see
+        // `ScrollMode::seed_held_key`).
         if let Some(key) = self.chords.scroll.map(|c| c.key) {
             if is_key_down(key) {
                 tracker.track(key, true);
@@ -234,6 +235,10 @@ impl ScrollState {
                 self.real_mods.fetch_and(!bit, Ordering::Release);
             }
         }
+        // A release of the hotkey's key the hook missed (see
+        // `ScrollMode::reconcile`). The real key state shows the moment
+        // before this event.
+        self.mode.reconcile(&mut self.tracker, is_key_down);
         let ev: KeyEvent = self.tracker.track(key, down);
         let (verdict, mut fx) = self.mode.on_key(ev);
         let mask = fx.contains(&Effect::MaskAlt);
