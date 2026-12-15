@@ -134,7 +134,12 @@ impl Setup {
     /// it, and the event is then tracked on top. Seeding before
     /// installing would miss a release in between and leave a modifier
     /// stuck.
-    pub(super) fn into_state(self) -> ScrollState {
+    ///
+    /// `carried`: keys whose press the previous mode took and whose
+    /// release it hasn't seen (a pick's label key still down): their
+    /// repeats and release stay swallowed. The real key state reads them
+    /// as up, so they're taken as down without asking it.
+    pub(super) fn into_state(self, carried: &[Key]) -> ScrollState {
         let held = held_mods();
         let mut tracker = KeyTracker::new();
         let mut mode = ScrollMode::new(self.chords, self.keys, held);
@@ -159,6 +164,10 @@ impl Setup {
                 mode.seed_held_key(key);
             }
         }
+        for &key in carried {
+            tracker.track(key, true);
+            mode.seed_taken_key(key);
+        }
         let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
         let mut bits = 0u8;
         for (vk, bit) in MOD_SIDES {
@@ -176,6 +185,7 @@ impl Setup {
             foreground: self.foreground,
             user_moved_pointer: self.user_moved_pointer,
             real_mods: self.real_mods,
+            ended: false,
         }
     }
 }
@@ -198,6 +208,8 @@ pub(super) struct ScrollState {
     foreground: isize,
     user_moved_pointer: Arc<AtomicBool>,
     real_mods: RealMods,
+    /// The handle was dropped: only releases of taken keys still matter.
+    ended: bool,
 }
 
 impl ScrollState {
@@ -216,6 +228,26 @@ impl ScrollState {
     pub(super) fn exit(&mut self, reason: ExitReason) {
         let fx = self.mode.exit(reason);
         self.emit(fx);
+    }
+
+    /// The session's handle was dropped. Returns whether the hooks can go
+    /// now (no key whose release the session takes is still down).
+    pub(super) fn end(&mut self) -> bool {
+        self.ended = true;
+        self.mode.end();
+        !self.mode.holding()
+    }
+
+    /// True once ended (the handle dropped, not just the mode exited:
+    /// the main thread may not have taken the exit yet) and every key
+    /// it took is up.
+    pub(super) fn drained(&self) -> bool {
+        self.ended && !self.mode.holding()
+    }
+
+    /// Keys this session swallowed whose release hasn't come yet.
+    pub(super) fn taken_keys(&self) -> Vec<Key> {
+        self.mode.taken_keys()
     }
 
     pub(super) fn command(&mut self, cmd: Command) {

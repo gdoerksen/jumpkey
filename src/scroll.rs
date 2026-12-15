@@ -275,6 +275,38 @@ impl ScrollMode {
         self.held_before.insert(key);
     }
 
+    /// `key`'s press was swallowed by the mode before this one (a pick
+    /// whose label key is still down), and its release hasn't come yet:
+    /// its repeats and release stay swallowed. Seeded whatever the real
+    /// key state says, which reads a key whose press was swallowed as up.
+    /// The caller also feeds it to its `KeyTracker` as a press.
+    pub fn seed_taken_key(&mut self, key: Key) {
+        self.held_before.remove(&key);
+        self.swallowed.insert(key);
+    }
+
+    /// The keys whose press was swallowed and whose release hasn't come
+    /// yet. A mode that starts while this one drains seeds them, so their
+    /// repeats and releases stay swallowed.
+    pub fn taken_keys(&self) -> Vec<Key> {
+        self.swallowed.iter().copied().collect()
+    }
+
+    /// True while a key whose repeats the mode swallows is still down:
+    /// after the mode ends, the input thread keeps its hook until they're
+    /// all up, so their releases don't reach the app.
+    pub fn holding(&self) -> bool {
+        !self.swallowed.is_empty() || !self.held_before.is_empty()
+    }
+
+    /// The session is over from the main thread's side (its handle was
+    /// dropped): like [`Self::exit`], but with nobody left to tell. Only
+    /// repeats and releases of keys already taken are taken from now on.
+    pub fn end(&mut self) {
+        self.exited = true;
+        self.alt_alone = false;
+    }
+
     /// Forget a release of a [`Self::seed_held_key`] key that the hook
     /// can't have seen (it was on its way when the hook went in), once
     /// `is_down` (the real key state) says the key is up, so its next
@@ -1490,6 +1522,57 @@ mod tests {
             fx,
             vec![Effect::Exit(ExitReason::Settings), Effect::OpenSettings]
         );
+    }
+
+    #[test]
+    fn holding_lasts_until_every_taken_key_is_up() {
+        let mut r = Rig::new();
+        r.ev(KEY_J, true);
+        r.ev(ESC, true);
+        assert!(r.mode.has_exited());
+        assert!(r.mode.holding());
+        r.ev(ESC, false);
+        assert!(r.mode.holding(), "j still down");
+        r.ev(KEY_J, false);
+        assert!(!r.mode.holding());
+    }
+
+    #[test]
+    fn the_hotkeys_key_holds_the_hook_after_the_mode_ends() {
+        // Its repeats would fire the hotkey again once the hook is gone.
+        let (mut m, mut t) = entry_rig(true);
+        m.end();
+        assert!(m.holding());
+        assert!(
+            m.taken_keys().is_empty(),
+            "not carried: the next mode reads it"
+        );
+        assert_eq!(m.on_key(t.track(KEY_J, true)).0, Verdict::Swallow);
+        assert_eq!(m.on_key(t.track(KEY_J, false)).0, Verdict::Pass);
+        assert!(!m.holding());
+    }
+
+    #[test]
+    fn end_takes_nothing_new() {
+        let mut r = Rig::new();
+        r.mode.end();
+        assert!(!r.mode.holding());
+        assert_eq!(r.tap(KEY_X), (Verdict::Pass, vec![], Verdict::Pass));
+        assert_eq!(r.tap(ESC), (Verdict::Pass, vec![], Verdict::Pass));
+    }
+
+    #[test]
+    fn keys_carried_from_a_pick_stay_taken() {
+        // A pick took `f`'s press; scroll mode starts before its release.
+        let mut r = Rig::new();
+        let f = phys(Row::Home, 3);
+        r.t.track(f, true);
+        r.mode.seed_taken_key(f);
+        r.mode.reconcile(&mut r.t, |_| false);
+        assert!(r.mode.holding());
+        assert_eq!(r.ev(f, true), (Verdict::Swallow, vec![]), "repeat");
+        assert_eq!(r.ev(f, false), (Verdict::Swallow, vec![]));
+        assert!(!r.mode.holding());
     }
 
     #[test]
